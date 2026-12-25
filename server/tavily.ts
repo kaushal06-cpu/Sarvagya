@@ -31,7 +31,8 @@ interface TavilyApiResponse {
 const TAVILY_ENDPOINT = 'https://api.tavily.com/search';
 
 export function isTavilyConfigured(): boolean {
-  return Boolean(process.env.TAVILY_API_KEY && process.env.TAVILY_API_KEY.trim().length > 0);
+  const k = process.env.TAVILY_API_KEY?.trim() || '';
+  return k.length >= 10;
 }
 
 function mapTimeRange(date: DateFilter): string | undefined {
@@ -42,12 +43,13 @@ function mapTimeRange(date: DateFilter): string | undefined {
   return undefined;
 }
 
-async function runSingleTavilyRequest(params: {
+export async function runSingleTavilyRequest(params: {
   query: string;
   topic: 'general' | 'news';
   includeImages: boolean;
   maxResults: number;
   timeRange?: string;
+  signal?: AbortSignal;
 }): Promise<TavilyApiResponse> {
   const apiKey = process.env.TAVILY_API_KEY?.trim();
   if (!apiKey) {
@@ -55,7 +57,10 @@ async function runSingleTavilyRequest(params: {
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timer = setTimeout(() => controller.abort(), 10000);
+  const onParentAbort = () => controller.abort();
+  params.signal?.addEventListener('abort', onParentAbort, { once: true });
+
   try {
     const body: Record<string, unknown> = {
       query: params.query,
@@ -91,14 +96,88 @@ async function runSingleTavilyRequest(params: {
     return (await response.json()) as TavilyApiResponse;
   } finally {
     clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onParentAbort);
   }
 }
 
-export async function searchTavilyMulti(
-  queries: string[],
+export function normalizeTavilyPayload(
+  payload: TavilyApiResponse,
+  tab: SearchTab,
+  blockedDomains: Set<string>,
+): TavilySearchBundle {
+  const sources: SourceResult[] = [];
+  const images: ImageResultItem[] = [];
+  const videos: VideoResultItem[] = [];
+  const news: NewsResultItem[] = [];
+  const seenImages = new Set<string>();
+  const seenUrls = new Set<string>();
+
+  for (const r of payload.results ?? []) {
+    const url = r.url?.trim() || '';
+    if (!url || !isSafeHttpUrl(url)) continue;
+    const domain = extractDomain(url);
+    if (blockedDomains.has(domain)) continue;
+    if (seenUrls.has(url)) continue;
+    seenUrls.add(url);
+
+    const title = (r.title || domain).trim();
+    const snippet = (r.content || '').replace(/\s+/g, ' ').trim().slice(0, 340);
+
+    sources.push({
+      index: sources.length + 1,
+      id: `web-${sources.length + 1}`,
+      title,
+      url,
+      domain,
+      snippet,
+      publishedAt: r.published_date,
+      faviconUrl: r.favicon && isSafeHttpUrl(r.favicon) ? r.favicon : undefined,
+      sourceOrigin: 'web',
+      score: r.score,
+    });
+
+    if (tab === 'news') {
+      news.push({
+        id: `news-${news.length + 1}`,
+        title,
+        url,
+        domain,
+        snippet,
+        publishedAt: r.published_date,
+      });
+    }
+  }
+
+  for (let i = 0; i < (payload.images ?? []).length; i += 1) {
+    const rawImg = payload.images![i];
+    const imgUrl = typeof rawImg === 'string' ? rawImg.trim() : (rawImg.url || '').trim();
+    const desc = typeof rawImg === 'string' ? '' : (rawImg.description || '').trim();
+    if (!imgUrl || !isSafeHttpUrl(imgUrl) || seenImages.has(imgUrl)) continue;
+    seenImages.add(imgUrl);
+    const domain = extractDomain(imgUrl);
+    if (blockedDomains.has(domain)) continue;
+
+    // Best-effort match to a retrieved source page from the same host for "Open source page"
+    const matchingPage = sources.find((s) => s.domain === domain);
+    images.push({
+      id: `img-${images.length + 1}`,
+      title: desc || matchingPage?.title || domain,
+      imageUrl: imgUrl,
+      sourceUrl: matchingPage?.url || imgUrl,
+      domain: matchingPage?.domain || domain,
+      description: desc || undefined,
+    });
+  }
+
+  return { sources, images, videos, news };
+}
+
+export async function searchTavilyOne(
+  query: string,
   tab: SearchTab,
   dateFilter: DateFilter = 'any',
   blockedDomains: Set<string> = new Set(),
+  signal?: AbortSignal,
 ): Promise<TavilySearchBundle> {
   if (!isTavilyConfigured()) {
     return {
@@ -107,124 +186,24 @@ export async function searchTavilyMulti(
       videos: [],
       news: [],
       error:
-        'Live web search is not configured yet. Add TAVILY_API_KEY in Settings → Secrets (or .env) to fetch live web, image, video, and news results.',
+        'Live web search is not configured yet. Add TAVILY_API_KEY in Settings → Secrets (or .env) to fetch live web, image, and news results.',
     };
   }
 
-  const timeRange = mapTimeRange(dateFilter);
-  const effectiveQueries =
-    tab === 'videos'
-      ? queries.slice(0, 2).map((q) => `${q} video youtube OR vimeo`)
-      : queries.slice(0, 3);
-
   try {
-    const requests = effectiveQueries.map((q) =>
-      runSingleTavilyRequest({
-        query: q,
-        topic: tab === 'news' ? 'news' : 'general',
-        includeImages: tab === 'images' || tab === 'all',
-        maxResults: tab === 'all' ? 8 : 10,
-        timeRange,
-      }),
-    );
-
-    const settled = await Promise.allSettled(requests);
-    const successful = settled
-      .filter((s): s is PromiseFulfilledResult<TavilyApiResponse> => s.status === 'fulfilled')
-      .map((s) => s.value);
-
-    if (successful.length === 0) {
-      const firstErr = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
-      return {
-        sources: [],
-        images: [],
-        videos: [],
-        news: [],
-        error:
-          firstErr?.reason instanceof Error
-            ? firstErr.reason.message
-            : 'Unable to reach live web search right now.',
-      };
-    }
-
-    const sources: SourceResult[] = [];
-    const images: ImageResultItem[] = [];
-    const videos: VideoResultItem[] = [];
-    const news: NewsResultItem[] = [];
-    const seenImages = new Set<string>();
-    const seenUrls = new Set<string>();
-
-    for (const payload of successful) {
-      for (const r of payload.results ?? []) {
-        const url = r.url?.trim() || '';
-        if (!url || !isSafeHttpUrl(url)) continue;
-        const domain = extractDomain(url);
-        if (blockedDomains.has(domain)) continue;
-        if (seenUrls.has(url)) continue;
-        seenUrls.add(url);
-
-        const title = (r.title || domain).trim();
-        const snippet = (r.content || '').replace(/\s+/g, ' ').trim().slice(0, 320);
-
-        sources.push({
-          index: sources.length + 1,
-          id: `web-${sources.length + 1}`,
-          title,
-          url,
-          domain,
-          snippet,
-          publishedAt: r.published_date,
-          faviconUrl: r.favicon && isSafeHttpUrl(r.favicon) ? r.favicon : undefined,
-          sourceOrigin: 'web',
-          score: r.score,
-        });
-
-        if (tab === 'news') {
-          news.push({
-            id: `news-${news.length + 1}`,
-            title,
-            url,
-            domain,
-            snippet,
-            publishedAt: r.published_date,
-          });
-        }
-
-        if (tab === 'videos') {
-          const ytMatch = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([A-Za-z0-9_-]{11})/);
-          videos.push({
-            id: `vid-${videos.length + 1}`,
-            title,
-            url,
-            domain,
-            snippet,
-            publishedAt: r.published_date,
-            thumbnailUrl: ytMatch ? `https://i.ytimg.com/vi/${ytMatch[1]}/hqdefault.jpg` : undefined,
-          });
-        }
-      }
-
-      for (const rawImg of payload.images ?? []) {
-        const imgUrl = typeof rawImg === 'string' ? rawImg.trim() : (rawImg.url || '').trim();
-        const desc = typeof rawImg === 'string' ? '' : (rawImg.description || '').trim();
-        if (!imgUrl || !isSafeHttpUrl(imgUrl) || seenImages.has(imgUrl)) continue;
-        seenImages.add(imgUrl);
-        const domain = extractDomain(imgUrl);
-        if (blockedDomains.has(domain)) continue;
-
-        images.push({
-          id: `img-${images.length + 1}`,
-          title: desc || domain,
-          imageUrl: imgUrl,
-          sourceUrl: imgUrl,
-          domain,
-          description: desc || undefined,
-        });
-      }
-    }
-
-    return { sources, images, videos, news };
+    const payload = await runSingleTavilyRequest({
+      query,
+      topic: tab === 'news' ? 'news' : 'general',
+      includeImages: tab === 'images' || tab === 'all',
+      maxResults: tab === 'images' ? 10 : 10,
+      timeRange: mapTimeRange(dateFilter),
+      signal,
+    });
+    return normalizeTavilyPayload(payload, tab, blockedDomains);
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { sources: [], images: [], videos: [], news: [] };
+    }
     return {
       sources: [],
       images: [],

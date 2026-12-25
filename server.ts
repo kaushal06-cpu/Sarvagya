@@ -5,23 +5,48 @@ import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { SarvagyaDB } from './server/db';
 import {
+  chatAiModeWithGemini,
   getGeminiModel,
+  identifyImageWithGemini,
   isGeminiConfigured,
   rewriteQueryWithGemini,
   streamAiOverview,
+  synthesizeSpeechWithGemini,
+  transcribeAudioWithGemini,
+  translateTextWithGemini,
 } from './server/gemini';
-import { isTavilyConfigured, searchTavilyMulti } from './server/tavily';
+import { fetchCurrency, fetchDictionary, fetchWeather, resolveCityGeo } from './server/instant';
+import {
+  fetchOsrmRoute,
+  reverseGeocodeNominatim,
+  searchNominatimPlaces,
+} from './server/nominatim';
+import { getSetupStatuses, logStartupKeySummary } from './server/setup';
+import { isTavilyConfigured, searchTavilyOne } from './server/tavily';
+import { isYouTubeConfigured, searchYouTubeVideos } from './server/youtube';
 import { computeInstantAnswer } from './src/lib/queryParser';
 import {
-  deduplicateAndCapSources,
   extractSignificantTerms,
   isNonsenseQuery,
   isResultRelevant,
   stripInvalidCitations,
   validateCitations,
 } from './src/lib/relevance';
+import {
+  extractPlaceQuery,
+  isLiveTimeSensitiveQuery,
+  mergeWithRRF,
+  shouldRewriteQuery,
+} from './src/lib/rrf';
 import { isSafeHttpUrl } from './src/lib/urlSafety';
-import type { DateFilter, RankingConfig, SearchMetaPayload, SearchTab, SourceResult } from './src/lib/types';
+import type {
+  DateFilter,
+  KnowledgePanelData,
+  RankingConfig,
+  SearchMetaPayload,
+  SearchTab,
+  SourceResult,
+} from './src/lib/types';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -36,11 +61,13 @@ interface CachedSearchRecord {
   meta: SearchMetaPayload;
   answer: string;
   followUps: string[];
+  relatedSearches: string[];
+  knowledgePanel: KnowledgePanelData | null;
   citationsValid: { validIndices: number[]; invalidIndices: number[]; citationCount: number };
   aiError?: string;
 }
 
-// --- Background crawler interval (optional extra source, runs only when admin starts it) ---
+// Background crawler interval (optional extra source, runs only when admin starts it)
 let crawlerTimer: ReturnType<typeof setInterval> | null = null;
 function ensureCrawlerLoop(): void {
   if (crawlerTimer) return;
@@ -55,7 +82,6 @@ function ensureCrawlerLoop(): void {
 }
 ensureCrawlerLoop();
 
-// --- Cookie helpers ---
 function parseCookies(req: Request): Record<string, string> {
   const header = req.headers.cookie;
   if (!header) return {};
@@ -120,7 +146,6 @@ function getRequestSession(req: Request): { token: string; userId: string; role:
   return { token, ...session };
 }
 
-// --- CSRF protection for state-changing requests ---
 function verifyCsrf(req: Request, res: Response, next: NextFunction): void {
   const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
   if (safeMethods.has(req.method)) return next();
@@ -138,14 +163,13 @@ function verifyCsrf(req: Request, res: Response, next: NextFunction): void {
         return next();
       }
     } catch {
-      // fall through to reject
+      // reject below
     }
   }
 
   res.status(403).json({ error: 'Cross-site request blocked.' });
 }
 
-// --- Sliding-window rate limiter ---
 const rateBuckets = new Map<string, number[]>();
 function createRateLimiter(bucketName: string, maxHits: number, windowMs: number) {
   return (req: Request, res: Response, next: NextFunction): void => {
@@ -164,7 +188,6 @@ function createRateLimiter(bucketName: string, maxHits: number, windowMs: number
     }
     hits.push(now);
     rateBuckets.set(key, hits);
-    // Occasional cleanup
     if (rateBuckets.size > 2000) {
       for (const [k, list] of rateBuckets.entries()) {
         const fresh = list.filter((t) => now - t < windowMs);
@@ -186,7 +209,9 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 }
 
 function normalizeTab(raw: unknown): SearchTab {
-  if (raw === 'images' || raw === 'videos' || raw === 'news') return raw;
+  if (raw === 'images' || raw === 'videos' || raw === 'news' || raw === 'maps' || raw === 'ai') {
+    return raw;
+  }
   return 'all';
 }
 
@@ -201,36 +226,40 @@ function sseWrite(res: Response, event: string, data: unknown): void {
 }
 
 function buildCacheKey(query: string, tab: SearchTab, dateFilter: DateFilter): string {
-  return `v2|${tab}|${dateFilter}|${ENABLE_LOCAL_INDEX ? 'local' : 'web'}|${query.trim().toLowerCase()}`;
+  return `v3|${tab}|${dateFilter}|${ENABLE_LOCAL_INDEX ? 'local' : 'web'}|${query.trim().toLowerCase()}`;
 }
 
 async function createApp() {
+  logStartupKeySummary();
+
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '10mb' }));
 
-  // Baseline security headers (avoid X-Frame-Options so AI Studio preview iframe works)
+  // Allow microphone and geolocation for same-origin and framed preview
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self)');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=(self)');
     next();
   });
 
-  // Apply CSRF check to state-changing /api routes
   app.use('/api', verifyCsrf);
 
-  const searchLimiter = createRateLimiter('search', 30, 60_000);
+  const searchLimiter = createRateLimiter('search', 35, 60_000);
+  const aiLimiter = createRateLimiter('ai', 20, 60_000);
   const authLimiter = createRateLimiter('auth', 15, 60_000);
-  const writeLimiter = createRateLimiter('write', 20, 60_000);
+  const writeLimiter = createRateLimiter('write', 25, 60_000);
+  const mapLimiter = createRateLimiter('maps', 25, 60_000);
   const adminLimiter = createRateLimiter('admin', 40, 60_000);
 
-  // --- Health ---
+  // --- Health & Setup Status (never exposes secret values) ---
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
       tavilyConfigured: isTavilyConfigured(),
+      youtubeConfigured: isYouTubeConfigured(),
       geminiConfigured: isGeminiConfigured(),
       geminiModel: getGeminiModel(),
       localIndexEnabled: ENABLE_LOCAL_INDEX,
@@ -240,12 +269,20 @@ async function createApp() {
     });
   });
 
-  // Never expose other users' query logs as suggestions
+  app.get('/api/setup/status', (_req, res) => {
+    res.json({
+      services: getSetupStatuses(),
+      geminiModel: getGeminiModel(),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Never expose other visitors' query logs as suggestions
   app.get('/api/suggest', (_req, res) => {
     res.json({ suggestions: [] });
   });
 
-  // --- Streaming Live Search + AI Overview (SSE) ---
+  // --- Fast Streaming Search + Parallel Rewrite + RRF Ranking (SSE) ---
   app.get('/api/search/stream', searchLimiter, async (req, res) => {
     const startTime = Date.now();
     const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 300) : '';
@@ -270,7 +307,6 @@ async function createApp() {
       return;
     }
 
-    // Nonsense / keyboard-mash guard: skip upstream API calls and answer plainly
     if (isNonsenseQuery(rawQuery)) {
       const meta: SearchMetaPayload = {
         query: rawQuery,
@@ -279,6 +315,7 @@ async function createApp() {
         detectedStyle: 'unrecognized',
         totalResults: 0,
         latencyMs: Date.now() - startTime,
+        resultsLatencyMs: Date.now() - startTime,
         cached: false,
         searchProvider: 'none',
         instantAnswer: null,
@@ -291,161 +328,217 @@ async function createApp() {
       sseWrite(
         res,
         'delta',
-        'That query does not look like recognizable text or a specific topic. Try rephrasing with a question, name, or phrase in any language.',
+        'That query does not look like recognizable text or a topic. Try phrasing a question or search term in any language.',
       );
       sseWrite(res, 'done', {
         followUps: [],
+        relatedSearches: [],
+        knowledgePanel: null,
         citationsValid: { validIndices: [], invalidIndices: [], citationCount: 0 },
         cached: false,
-        answer:
-          'That query does not look like recognizable text or a specific topic. Try rephrasing with a question, name, or phrase in any language.',
+        aiLatencyMs: 0,
       });
       res.end();
       return;
     }
 
+    const isLiveQuery = isLiveTimeSensitiveQuery(rawQuery);
     const cacheKey = buildCacheKey(rawQuery, tab, dateFilter);
-    if (!retry) {
+
+    // Check cache (NEVER cache live/time/weather/currency/price queries!)
+    if (!retry && !isLiveQuery && tab !== 'videos') {
       const cachedRaw = db.getCached(cacheKey);
       if (cachedRaw) {
         try {
           const cached = JSON.parse(cachedRaw) as CachedSearchRecord;
-          const cachedMeta: SearchMetaPayload = {
+          const latency = Date.now() - startTime;
+          sseWrite(res, 'meta', {
             ...cached.meta,
             cached: true,
-            latencyMs: Date.now() - startTime,
-          };
-          sseWrite(res, 'meta', cachedMeta);
-          if (cached.answer) {
-            sseWrite(res, 'delta', cached.answer);
-          }
-          if (cached.aiError) {
-            sseWrite(res, 'ai_error', { message: cached.aiError });
-          }
+            latencyMs: latency,
+            resultsLatencyMs: latency,
+          });
+          if (cached.answer) sseWrite(res, 'delta', cached.answer);
+          if (cached.aiError) sseWrite(res, 'ai_error', { message: cached.aiError });
           sseWrite(res, 'done', {
             followUps: cached.followUps,
+            relatedSearches: cached.relatedSearches ?? [],
+            knowledgePanel: cached.knowledgePanel ?? null,
             citationsValid: cached.citationsValid,
             cached: true,
+            aiLatencyMs: 0,
             answer: cached.answer,
           });
-          db.logSearchMetric(cachedMeta.totalResults, cachedMeta.latencyMs);
+          db.logSearchMetric(cached.meta.totalResults, latency);
           res.end();
           return;
         } catch {
-          // ignore malformed cache entry
+          // continue to fresh search
         }
       }
     }
 
     try {
-      const instantAnswer = tab === 'all' ? computeInstantAnswer(rawQuery) : null;
-
-      // 1. Understand ANY language / Hinglish / typos with Gemini while keeping original query
-      const rewriteResult = await rewriteQueryWithGemini(rawQuery);
-      const rewrittenQueries = rewriteResult.rewrittenQueries;
-      const detectedStyle = rewriteResult.detectedStyle;
-
-      if (abortController.signal.aborted) {
+      // Dedicated YouTube Data API v3 branch for Videos tab
+      if (tab === 'videos') {
+        const yt = await searchYouTubeVideos(rawQuery, db, abortController.signal);
+        const resultsLatencyMs = Date.now() - startTime;
+        const meta: SearchMetaPayload = {
+          query: rawQuery,
+          tab,
+          rewrittenQueries: [rawQuery],
+          detectedStyle: 'same as user',
+          totalResults: yt.videos.length,
+          latencyMs: resultsLatencyMs,
+          resultsLatencyMs,
+          cached: yt.cached,
+          isLiveQuery,
+          searchProvider: yt.videos.length > 0 ? 'youtube' : 'none',
+          videoError: yt.error,
+          instantAnswer: null,
+          sources: [],
+          images: [],
+          videos: yt.videos,
+          news: [],
+        };
+        sseWrite(res, 'meta', meta);
+        sseWrite(res, 'done', {
+          followUps: [],
+          relatedSearches: [],
+          knowledgePanel: null,
+          citationsValid: { validIndices: [], invalidIndices: [], citationCount: 0 },
+          cached: yt.cached,
+          aiLatencyMs: 0,
+        });
+        db.logSearchMetric(yt.videos.length, resultsLatencyMs);
         res.end();
         return;
       }
 
-      // 2. Fetch live web results from Tavily (for web, images, videos, news)
+      const instantAnswer = tab === 'all' ? computeInstantAnswer(rawQuery) : null;
+      const placeQuery = tab === 'all' ? extractPlaceQuery(rawQuery) : null;
       const blockedDomains = db.getBlockedDomainSet();
-      const tavilyBundle = await searchTavilyMulti(rewrittenQueries, tab, dateFilter, blockedDomains);
 
-      // 3. Optionally blend local crawler index (strictly opt-in via SARVAGYA_ENABLE_LOCAL_INDEX="true")
+      // SPEED: Launch original Tavily query (1 query by default to save credits!)
+      // and conditionally run Gemini rewrite IN PARALLEL only when useful.
+      const wantRewrite = shouldRewriteQuery(rawQuery) && isGeminiConfigured();
+      const rewritePromise = wantRewrite
+        ? rewriteQueryWithGemini(rawQuery)
+        : Promise.resolve({ rewrittenQueries: [rawQuery], detectedStyle: 'same as user' });
+
+      const primaryTavilyPromise = searchTavilyOne(
+        rawQuery,
+        tab,
+        dateFilter,
+        blockedDomains,
+        abortController.signal,
+      );
+
+      // Show web results immediately as soon as the primary Tavily call completes
+      const primaryBundle = await primaryTavilyPromise;
       const localSources: SourceResult[] =
         ENABLE_LOCAL_INDEX && tab === 'all' ? db.searchLocalIndex(rawQuery, 4) : [];
 
-      // 4. Relevance filtering (rejects single common-word matches on multi-word queries)
-      const significanceTerms = extractSignificantTerms(rewrittenQueries.join(' '));
-      const relevantWeb = tavilyBundle.sources.filter((s) =>
+      const rankLists: SourceResult[][] = [primaryBundle.sources];
+      if (localSources.length > 0) rankLists.push(localSources);
+
+      const significanceTerms = extractSignificantTerms(rawQuery);
+      const filteredPrimary = primaryBundle.sources.filter((s) =>
         isResultRelevant(significanceTerms, s.title, s.snippet, s.url, s.score),
       );
-      const mergedSources = deduplicateAndCapSources([...relevantWeb, ...localSources], 3);
-
-      const relevantNews = tavilyBundle.news.filter((n) =>
-        isResultRelevant(significanceTerms, n.title, n.snippet, n.url),
-      );
-      const relevantVideos = tavilyBundle.videos.filter((v) =>
-        isResultRelevant(significanceTerms, v.title, v.snippet, v.url),
+      const initialSources = mergeWithRRF(
+        filteredPrimary.length > 0 ? [filteredPrimary, localSources] : rankLists,
+        rawQuery,
+        { maxPerDomain: 3, maxResults: 12 },
       );
 
-      let searchProvider: SearchMetaPayload['searchProvider'] = 'none';
-      if (tavilyBundle.sources.length > 0 || tavilyBundle.images.length > 0 || !tavilyBundle.error) {
-        searchProvider = 'tavily';
-      } else if (localSources.length > 0) {
-        searchProvider = 'local-only';
-      }
+      const resultsLatencyMs = Date.now() - startTime;
+      const searchProvider: SearchMetaPayload['searchProvider'] =
+        primaryBundle.sources.length > 0 || primaryBundle.images.length > 0 || !primaryBundle.error
+          ? 'tavily'
+          : localSources.length > 0
+            ? 'local-only'
+            : 'none';
 
       const totalResults =
         tab === 'images'
-          ? tavilyBundle.images.length
-          : tab === 'videos'
-            ? relevantVideos.length
-            : tab === 'news'
-              ? relevantNews.length
-              : mergedSources.length;
+          ? primaryBundle.images.length
+          : tab === 'news'
+            ? primaryBundle.news.length
+            : initialSources.length;
 
-      const meta: SearchMetaPayload = {
+      const initialMeta: SearchMetaPayload = {
         query: rawQuery,
         tab,
-        rewrittenQueries,
-        detectedStyle,
+        rewrittenQueries: [rawQuery],
+        detectedStyle: 'same as user',
         totalResults,
-        latencyMs: Date.now() - startTime,
+        latencyMs: resultsLatencyMs,
+        resultsLatencyMs,
         cached: false,
+        isLiveQuery,
+        isPlaceQuery: Boolean(placeQuery),
+        placeQuery: placeQuery || undefined,
         searchProvider,
-        searchError: tavilyBundle.error,
+        searchError: primaryBundle.error,
         instantAnswer,
-        sources: mergedSources,
-        images: tavilyBundle.images,
-        videos: relevantVideos,
-        news: relevantNews,
+        sources: initialSources,
+        images: primaryBundle.images,
+        videos: [],
+        news: primaryBundle.news,
       };
 
-      sseWrite(res, 'meta', meta);
-      db.logSearchMetric(totalResults, meta.latencyMs);
+      // Emit results FIRST before starting AI streaming
+      if (!abortController.signal.aborted) {
+        sseWrite(res, 'meta', initialMeta);
+      }
+      db.logSearchMetric(totalResults, resultsLatencyMs);
 
       if (abortController.signal.aborted) {
         res.end();
         return;
       }
 
-      // 5. Stream AI Overview on All tab (and whenever live sources exist)
-      const shouldSynthesize = tab === 'all';
+      // Now await the parallel rewrite result (already running alongside Tavily!)
+      const rewriteResult = await rewritePromise;
+      const detectedStyle = rewriteResult.detectedStyle;
+
+      // Stream AI Overview strictly on All tab
       let finalAnswer = '';
       let followUps: string[] = [];
+      let relatedSearches: string[] = [];
+      let knowledgePanel: KnowledgePanelData | null = null;
       let aiError: string | undefined;
+      let aiLatencyMs = 0;
 
-      if (shouldSynthesize) {
+      if (tab === 'all') {
         if (!isGeminiConfigured()) {
-          aiError =
-            'AI Overview is unavailable because GEMINI_API_KEY is not configured on the server.';
+          aiError = 'AI Overview is unavailable because GEMINI_API_KEY is not configured on the server.';
           sseWrite(res, 'ai_error', { message: aiError });
-        } else if (mergedSources.length === 0 && tavilyBundle.error) {
-          // Do not synthesize facts from zero web sources when live search isn't configured
-          aiError =
-            'AI Overview needs live web sources to stay grounded. Configure TAVILY_API_KEY on the server and retry.';
+        } else if (initialSources.length === 0 && primaryBundle.error) {
+          aiError = 'AI Overview needs live web sources to stay grounded. Configure TAVILY_API_KEY on the server and retry.';
           sseWrite(res, 'ai_error', { message: aiError });
         } else {
+          const aiStart = Date.now();
           try {
             const result = await streamAiOverview({
               query: rawQuery,
               detectedStyle,
-              sources: mergedSources,
+              sources: initialSources,
               signal: abortController.signal,
               onDelta: (chunk) => {
                 if (!abortController.signal.aborted) {
-                  const safeChunk = chunk;
-                  sseWrite(res, 'delta', safeChunk);
+                  sseWrite(res, 'delta', chunk);
                 }
               },
             });
-            finalAnswer = stripInvalidCitations(result.fullText, mergedSources.length);
+            aiLatencyMs = Date.now() - aiStart;
+            finalAnswer = stripInvalidCitations(result.fullText, initialSources.length);
             followUps = result.followUps;
+            relatedSearches = result.relatedSearches;
+            knowledgePanel = result.knowledgePanel;
           } catch (err) {
+            aiLatencyMs = Date.now() - aiStart;
             const msg = err instanceof Error ? err.message : 'AI Overview failed.';
             aiError = /429|quota|rate/i.test(msg)
               ? 'AI Overview hit a rate limit. Your retrieved results are shown below — try again shortly.'
@@ -455,14 +548,25 @@ async function createApp() {
         }
       }
 
-      const citationsValid = validateCitations(finalAnswer, mergedSources);
+      const citationsValid = validateCitations(finalAnswer, initialSources);
+      const finalMeta: SearchMetaPayload = {
+        ...initialMeta,
+        rewrittenQueries: rewriteResult.rewrittenQueries,
+        detectedStyle,
+        aiLatencyMs,
+        knowledgePanel,
+        relatedSearches,
+        peopleAlsoAsk: followUps,
+      };
 
-      // Cache successful complete responses (skip caching transient errors or unconfigured states)
-      if (!tavilyBundle.error && !aiError && (tab !== 'all' || finalAnswer.length > 0)) {
+      // Cache only non-live successful results
+      if (!isLiveQuery && !primaryBundle.error && !aiError && (tab !== 'all' || finalAnswer.length > 0)) {
         const record: CachedSearchRecord = {
-          meta,
+          meta: finalMeta,
           answer: finalAnswer,
           followUps,
+          relatedSearches,
+          knowledgePanel,
           citationsValid,
         };
         db.setCached(cacheKey, JSON.stringify(record), CACHE_TTL_MS);
@@ -471,8 +575,13 @@ async function createApp() {
       if (!abortController.signal.aborted) {
         sseWrite(res, 'done', {
           followUps,
+          relatedSearches,
+          knowledgePanel,
+          rewrittenQueries: rewriteResult.rewrittenQueries,
+          detectedStyle,
           citationsValid,
           cached: false,
+          aiLatencyMs,
           answer: finalAnswer,
         });
       }
@@ -487,12 +596,206 @@ async function createApp() {
     }
   });
 
+  // --- MediaRecorder Audio Transcription (Gemini v1beta gemini-3.5-transcribe) ---
+  app.post('/api/transcribe', aiLimiter, async (req, res) => {
+    try {
+      const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+      const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/webm';
+      if (!audioBase64 || audioBase64.length > 9_000_000) {
+        res.status(400).json({ error: 'Invalid or oversized audio recording (max ~6 MB).' });
+        return;
+      }
+      const text = await transcribeAudioWithGemini(audioBase64, mimeType);
+      res.json({ text });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not transcribe audio.',
+      });
+    }
+  });
+
+  // --- Optional Read Aloud TTS (Gemini v1beta gemini-3.8-flash-lite-tts) ---
+  app.post('/api/tts', aiLimiter, async (req, res) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (!text) {
+        res.status(400).json({ error: 'Text is required.' });
+        return;
+      }
+      const audioBase64 = await synthesizeSpeechWithGemini(text);
+      if (!audioBase64) {
+        res.status(503).json({ error: 'Voice synthesis unavailable.' });
+        return;
+      }
+      res.json({ audioBase64, mimeType: 'audio/wav' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'TTS failed.' });
+    }
+  });
+
+  // --- Search by Image (Gemini multimodal) ---
+  app.post('/api/vision/search', aiLimiter, async (req, res) => {
+    try {
+      const imageBase64 = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64.trim() : '';
+      const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'image/jpeg';
+      const hint = typeof req.body?.hint === 'string' ? req.body.hint.trim() : '';
+      if (!imageBase64 || imageBase64.length > 9_000_000) {
+        res.status(400).json({ error: 'Please upload an image under 6 MB.' });
+        return;
+      }
+      const result = await identifyImageWithGemini(imageBase64, mimeType, hint);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not analyze image.',
+      });
+    }
+  });
+
+  // --- AI Mode Conversational Follow-up Chat ---
+  app.post('/api/ai/chat', aiLimiter, async (req, res) => {
+    try {
+      const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1200) : '';
+      const previousInteractionId =
+        typeof req.body?.previousInteractionId === 'string' ? req.body.previousInteractionId.trim() : undefined;
+      if (!message) {
+        res.status(400).json({ error: 'Message is required.' });
+        return;
+      }
+
+      // Ground fresh first turn or follow-up with 1 live Tavily search when available
+      let sources: SourceResult[] = [];
+      if (isTavilyConfigured()) {
+        const bundle = await searchTavilyOne(message, 'all', 'any', db.getBlockedDomainSet());
+        sources = bundle.sources.slice(0, 6);
+      }
+
+      const out = await chatAiModeWithGemini({
+        message,
+        previousInteractionId,
+        sources,
+      });
+
+      res.json({
+        reply: out.reply,
+        interactionId: out.interactionId,
+        sources,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'AI Mode chat failed.',
+      });
+    }
+  });
+
+  // --- OpenStreetMap Nominatim & OSRM Maps Proxy (submit-only, max 1 req/sec) ---
+  app.get('/api/maps/search', mapLimiter, async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const lat = Number(req.query.lat);
+    const lon = Number(req.query.lon);
+    const near = Number.isFinite(lat) && Number.isFinite(lon) ? { lat, lon } : undefined;
+    const out = await searchNominatimPlaces(q, db, near);
+    res.json(out);
+  });
+
+  app.get('/api/maps/reverse', mapLimiter, async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lon = Number(req.query.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      res.status(400).json({ error: 'Valid lat and lon coordinates required.' });
+      return;
+    }
+    const out = await reverseGeocodeNominatim(lat, lon, db);
+    res.json(out);
+  });
+
+  app.get('/api/maps/directions', mapLimiter, async (req, res) => {
+    const fromLat = Number(req.query.fromLat);
+    const fromLon = Number(req.query.fromLon);
+    const toLat = Number(req.query.toLat);
+    const toLon = Number(req.query.toLon);
+    if (![fromLat, fromLon, toLat, toLon].every(Number.isFinite)) {
+      res.status(400).json({ error: 'Valid origin and destination coordinates required.' });
+      return;
+    }
+    const out = await fetchOsrmRoute({ lat: fromLat, lon: fromLon }, { lat: toLat, lon: toLon });
+    res.json(out);
+  });
+
+  // --- Live Instant Answers (never cached as stale search results) ---
+  app.get('/api/instant/timezone', searchLimiter, async (req, res) => {
+    const city = typeof req.query.city === 'string' ? req.query.city.trim() : '';
+    if (!city) {
+      res.status(400).json({ error: 'City is required.' });
+      return;
+    }
+    try {
+      const geo = await resolveCityGeo(city);
+      if (!geo) {
+        res.status(404).json({ error: `Could not resolve timezone for "${city}".` });
+        return;
+      }
+      res.json(geo);
+    } catch {
+      res.status(502).json({ error: 'Timezone lookup failed.' });
+    }
+  });
+
+  app.get('/api/instant/weather', searchLimiter, async (req, res) => {
+    try {
+      const city = typeof req.query.city === 'string' ? req.query.city.trim() : undefined;
+      const lat = Number(req.query.lat);
+      const lon = Number(req.query.lon);
+      const coords = Number.isFinite(lat) && Number.isFinite(lon) ? { lat, lon } : undefined;
+      const data = await fetchWeather(city, coords);
+      res.json(data);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Weather lookup failed.' });
+    }
+  });
+
+  app.get('/api/instant/currency', searchLimiter, async (req, res) => {
+    try {
+      const amount = Number(req.query.amount) || 1;
+      const from = typeof req.query.from === 'string' ? req.query.from : 'USD';
+      const to = typeof req.query.to === 'string' ? req.query.to : 'INR';
+      const data = await fetchCurrency(amount, from, to);
+      res.json(data);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Currency lookup failed.' });
+    }
+  });
+
+  app.get('/api/instant/dictionary', searchLimiter, async (req, res) => {
+    try {
+      const word = typeof req.query.word === 'string' ? req.query.word : '';
+      const data = await fetchDictionary(word);
+      res.json(data);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Dictionary lookup failed.' });
+    }
+  });
+
+  app.post('/api/instant/translate', aiLimiter, async (req, res) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const targetLang = typeof req.body?.targetLang === 'string' ? req.body.targetLang.trim() : 'English';
+      if (!text) {
+        res.status(400).json({ error: 'Text to translate is required.' });
+        return;
+      }
+      const data = await translateTextWithGemini(text, targetLang);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Translation failed.' });
+    }
+  });
+
   // --- AI Overview Feedback ---
   app.post('/api/feedback', writeLimiter, (req, res) => {
     const query = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 300) : '';
     const vote = req.body?.vote;
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : '';
-
     if (!query || (vote !== 'up' && vote !== 'down')) {
       res.status(400).json({ error: 'Invalid feedback payload.' });
       return;
@@ -504,11 +807,9 @@ async function createApp() {
   // --- Takedown Request ---
   app.post('/api/takedown', writeLimiter, (req, res) => {
     const targetUrl = typeof req.body?.targetUrl === 'string' ? req.body.targetUrl.trim() : '';
-    const requesterEmail =
-      typeof req.body?.requesterEmail === 'string' ? req.body.requesterEmail.trim() : '';
+    const requesterEmail = typeof req.body?.requesterEmail === 'string' ? req.body.requesterEmail.trim() : '';
     const reason = req.body?.reason;
     const details = typeof req.body?.details === 'string' ? req.body.details.trim() : '';
-
     const validReasons = new Set(['copyright', 'privacy', 'malware', 'defamation', 'other']);
     if (!isSafeHttpUrl(targetUrl)) {
       res.status(400).json({ error: 'Please provide a valid http or https URL.' });
@@ -526,22 +827,14 @@ async function createApp() {
       res.status(400).json({ error: 'Please provide between 10 and 2000 characters of detail.' });
       return;
     }
-
-    const created = db.createTakedown({
-      targetUrl,
-      requesterEmail,
-      reason,
-      details,
-    });
-    res.status(201).json({ request: created });
+    res.status(201).json({ request: db.createTakedown({ targetUrl, requesterEmail, reason, details }) });
   });
 
-  // --- Optional User Accounts (persistent SQLite sessions + httpOnly cookie) ---
+  // --- Optional User Accounts (persistent SQLite sessions + HttpOnly cookie) ---
   app.post('/api/auth/register', authLimiter, (req, res) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       res.status(400).json({ error: 'Enter a valid email address.' });
       return;
@@ -554,15 +847,12 @@ async function createApp() {
       res.status(400).json({ error: 'Password must be at least 8 characters.' });
       return;
     }
-
     const outcome = db.registerUser(email, name, password);
     if ('error' in outcome) {
       res.status(409).json({ error: outcome.error });
       return;
     }
-
-    const token = db.createSession(outcome.id, outcome.role, SESSION_TTL_MS);
-    setSessionCookie(req, res, token);
+    setSessionCookie(req, res, db.createSession(outcome.id, outcome.role, SESSION_TTL_MS));
     res.status(201).json({ user: outcome });
   });
 
@@ -578,29 +868,22 @@ async function createApp() {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
-    const token = db.createSession(user.id, user.role, SESSION_TTL_MS);
-    setSessionCookie(req, res, token);
+    setSessionCookie(req, res, db.createSession(user.id, user.role, SESSION_TTL_MS));
     res.json({ user });
   });
 
   app.post('/api/auth/logout', (req, res) => {
-    const cookies = parseCookies(req);
-    db.deleteSession(cookies[SESSION_COOKIE_NAME]);
+    db.deleteSession(parseCookies(req)[SESSION_COOKIE_NAME]);
     clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
   app.get('/api/auth/me', (req, res) => {
     const session = getRequestSession(req);
-    if (!session) {
-      res.json({ user: null });
-      return;
-    }
-    const user = db.getUserById(session.userId);
-    res.json({ user });
+    res.json({ user: session ? db.getUserById(session.userId) : null });
   });
 
-  // --- Admin Auth (ENV passcode ONLY; NO first-visitor claim route) ---
+  // --- Admin Auth (ENV passcode ONLY) ---
   app.get('/api/admin/status', (_req, res) => {
     res.json({ envConfigured: db.isAdminEnvConfigured() });
   });
@@ -608,8 +891,7 @@ async function createApp() {
   app.post('/api/admin/login', authLimiter, (req, res) => {
     if (!db.isAdminEnvConfigured()) {
       res.status(503).json({
-        error:
-          'Admin access is disabled until SARVAGYA_ADMIN_PASSCODE is set in your server environment (.env).',
+        error: 'Admin access is disabled until SARVAGYA_ADMIN_PASSCODE is set in your server environment (.env).',
       });
       return;
     }
@@ -618,24 +900,22 @@ async function createApp() {
       res.status(401).json({ error: 'Invalid administrator passcode.' });
       return;
     }
-    const token = db.createSession('admin-operator', 'admin', 12 * 3600 * 1000);
-    setSessionCookie(req, res, token);
+    setSessionCookie(req, res, db.createSession('admin-operator', 'admin', 12 * 3600 * 1000));
     res.json({ ok: true });
   });
 
   app.post('/api/admin/logout', (req, res) => {
-    const cookies = parseCookies(req);
-    db.deleteSession(cookies[SESSION_COOKIE_NAME]);
+    db.deleteSession(parseCookies(req)[SESSION_COOKIE_NAME]);
     clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
-  // --- Protected Admin Endpoints ---
   app.get('/api/admin/overview', adminLimiter, requireAdmin, (_req, res) => {
     res.json({
       overview: db.getOverview({
         localIndexEnabled: ENABLE_LOCAL_INDEX,
         tavilyConfigured: isTavilyConfigured(),
+        youtubeConfigured: isYouTubeConfigured(),
         geminiConfigured: isGeminiConfigured(),
         geminiModel: getGeminiModel(),
       }),
@@ -663,8 +943,7 @@ async function createApp() {
   });
 
   app.post('/api/admin/crawl/step', adminLimiter, requireAdmin, async (_req, res) => {
-    const result = await db.processFrontierStep(2);
-    res.json(result);
+    res.json(await db.processFrontierStep(2));
   });
 
   app.post('/api/admin/urls', adminLimiter, requireAdmin, (req, res) => {
@@ -686,8 +965,7 @@ async function createApp() {
       res.status(400).json({ error: 'Domain is required.' });
       return;
     }
-    const rule = db.setDomainBlock(domain, blocked, reason);
-    res.json({ rule });
+    res.json({ rule: db.setDomainBlock(domain, blocked, reason) });
   });
 
   app.put('/api/admin/ranking', adminLimiter, requireAdmin, (req, res) => {
@@ -727,23 +1005,76 @@ async function createApp() {
     res.json({ request: updated });
   });
 
-  // --- Static assets / Vite dev middleware ---
+  // --- Static / Vite dev middleware ---
   if (!isProduction) {
+    const enableHmr = process.env.ENABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: enableHmr,
+        ws: enableHmr ? undefined : false,
+      },
       appType: 'spa',
     });
+
+    if (!enableHmr) {
+      // Vite 8.3.0 still injects /@vite/client with a ws://localhost:24678 connection
+      // in middlewareMode even when hmr/ws are false. Serving this shim preserves CSS
+      // injection and module exports while completely avoiding dead WebSocket errors.
+      const noHmrClient = `
+const sheetsMap = new Map();
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export function createHotContext() {
+  const noop = () => {};
+  return { data: {}, accept: noop, acceptExports: noop, dispose: noop, prune: noop, invalidate: noop, decline: noop, on: noop, off: noop, send: noop };
+}
+export class ErrorOverlay extends HTMLElement {}
+`.trimStart();
+      app.get('/@vite/client', (_req, res) => {
+        res.type('application/javascript').send(noHmrClient);
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get(/^(?!\/api\/).*/, (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(503).send('Build output not found. Run npm run build.');
-      }
+      if (fs.existsSync(indexFile)) res.sendFile(indexFile);
+      else res.status(503).send('Build output not found. Run npm run build.');
     });
   }
 

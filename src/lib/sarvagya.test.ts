@@ -13,6 +13,13 @@ import {
 } from './relevance';
 import { computeSimHash, hammingDistanceHex } from './simhash';
 import {
+  extractPlaceQuery,
+  isLiveTimeSensitiveQuery,
+  mergeWithRRF,
+  shouldRewriteQuery,
+} from './rrf';
+import { detectInstantWidgetIntent, resolveKnownTimeZone } from './instantAnswers';
+import {
   isBlockedHostname,
   isCrawlerTrap,
   isPrivateOrBlockedIp,
@@ -239,3 +246,91 @@ test('50-query multilingual, Hinglish, typo, current-event, and nonsense suite',
     }
   }
 });
+
+test('RRF rewrite heuristic triggers on non-ASCII, Hinglish, typos, and long questions only', () => {
+  assert.equal(shouldRewriteQuery('quantum computing'), false);
+  assert.equal(shouldRewriteQuery('react documentation'), false);
+  assert.equal(shouldRewriteQuery('अहमदाबाद मौसम'), true);
+  assert.equal(shouldRewriteQuery('python seekhne ke liye best course batao'), true);
+  assert.equal(shouldRewriteQuery('how should i learn rust systems programming?'), true);
+  assert.equal(shouldRewriteQuery('weathr forcast mumabi sooooo fast'), true);
+});
+
+test('Live time-sensitive queries bypass cache and place queries detect map intent', () => {
+  assert.equal(isLiveTimeSensitiveQuery('what time is it'), true);
+  assert.equal(isLiveTimeSensitiveQuery('abhi kitne baje hai'), true);
+  assert.equal(isLiveTimeSensitiveQuery('weather in Ahmedabad'), true);
+  assert.equal(isLiveTimeSensitiveQuery('100 usd to inr'), true);
+  assert.equal(isLiveTimeSensitiveQuery('history of Rani ki Vav stepwell'), false);
+
+  assert.equal(extractPlaceQuery('map of Sabarmati Ashram'), 'Sabarmati Ashram');
+  assert.equal(extractPlaceQuery('cafes in Pune'), 'cafes in Pune');
+  assert.equal(extractPlaceQuery('restaurants near me'), 'restaurants near me');
+  assert.equal(extractPlaceQuery('define ephemeral'), null);
+  assert.equal(extractPlaceQuery('25 * 4'), null);
+});
+
+test('mergeWithRRF fuses lists, deduplicates canonical URLs, caps domains, and reindexes', () => {
+  const mk = (id: string, url: string, domain: string, title: string, publishedAt?: string): SourceResult => ({
+    index: 0,
+    id,
+    title,
+    url,
+    domain,
+    snippet: 'Solar power grid engineering report detailing efficiency gains across modern installations.',
+    sourceOrigin: 'web',
+    publishedAt,
+  });
+
+  const listA = [
+    mk('a1', 'https://wikipedia.org/wiki/Solar_power', 'wikipedia.org', 'Solar power overview'),
+    mk('a2', 'https://blog.example/s1', 'blog.example', 'Solar blog 1'),
+    mk('a3', 'https://blog.example/s2', 'blog.example', 'Solar blog 2'),
+    mk('a4', 'https://blog.example/s3', 'blog.example', 'Solar blog 3'),
+  ];
+  const listB = [
+    mk('b1', 'https://www.wikipedia.org/wiki/Solar_power/', 'wikipedia.org', 'Solar power overview'),
+    mk('b2', 'https://nasa.gov/solar-energy', 'nasa.gov', 'NASA Solar Energy', new Date().toISOString()),
+  ];
+
+  const merged = mergeWithRRF([listA, listB], 'solar power energy', { maxPerDomain: 2, maxResults: 10 });
+  assert.equal(merged[0].domain, 'wikipedia.org');
+  assert.equal(merged.filter((r) => r.domain === 'wikipedia.org').length, 1);
+  assert.equal(merged.filter((r) => r.domain === 'blog.example').length, 2);
+  assert.deepEqual(
+    merged.map((r) => r.index),
+    merged.map((_, i) => i + 1),
+  );
+  assert.ok((merged[0].rrfScore ?? 0) > (merged[merged.length - 1].rrfScore ?? 0));
+});
+
+test('Instant answer detector handles clock (EN/Hinglish/HI/GU), weather, currency, dictionary, translate, timer, and stopwatch', () => {
+  assert.deepEqual(detectInstantWidgetIntent('what time is it'), { kind: 'clock' });
+  assert.deepEqual(detectInstantWidgetIntent('abhi time kya hua hai'), { kind: 'clock' });
+  assert.deepEqual(detectInstantWidgetIntent('kitne baje hai'), { kind: 'clock' });
+  assert.deepEqual(detectInstantWidgetIntent('અત્યારે કેટલા વાગ્યા'), { kind: 'clock' });
+  assert.deepEqual(detectInstantWidgetIntent('समय क्या हुआ'), { kind: 'clock' });
+
+  const ahmedabadClock = detectInstantWidgetIntent('ahmedabad me time');
+  assert.equal(ahmedabadClock?.kind, 'clock');
+  if (ahmedabadClock?.kind === 'clock') {
+    assert.equal(ahmedabadClock.timeZone, 'Asia/Kolkata');
+  }
+  assert.equal(resolveKnownTimeZone('Tokyo'), 'Asia/Tokyo');
+
+  assert.deepEqual(detectInstantWidgetIntent('weather in Mumbai'), { kind: 'weather', city: 'Mumbai' });
+  assert.deepEqual(detectInstantWidgetIntent('aaj ka mausam'), { kind: 'weather' });
+  assert.deepEqual(detectInstantWidgetIntent('100 usd to inr'), { kind: 'currency', amount: 100, from: 'USD', to: 'INR' });
+  assert.deepEqual(detectInstantWidgetIntent('define serendipity'), { kind: 'dictionary', word: 'serendipity' });
+  assert.deepEqual(detectInstantWidgetIntent('ubiquitous ka matlab'), { kind: 'dictionary', word: 'ubiquitous' });
+  assert.deepEqual(detectInstantWidgetIntent('translate good morning to hindi'), {
+    kind: 'translate',
+    text: 'good morning',
+    targetLang: 'hindi',
+  });
+  assert.deepEqual(detectInstantWidgetIntent('timer 5 min'), { kind: 'timer', seconds: 300 });
+  assert.deepEqual(detectInstantWidgetIntent('30 sec timer'), { kind: 'timer', seconds: 30 });
+  assert.deepEqual(detectInstantWidgetIntent('stopwatch'), { kind: 'stopwatch' });
+  assert.equal(detectInstantWidgetIntent('how does CRISPR gene editing work'), null);
+});
+

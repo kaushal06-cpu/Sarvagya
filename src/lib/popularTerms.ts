@@ -1,0 +1,28 @@
+// Curated neutral public search topics used alongside the visitor's own browser history.
+// Never sourced from other visitors' private query logs.
+export const POPULAR_PUBLIC_TERMS: string[] = [
+  'what time is it',
+  'time in tokyo',
+  'time in london',
+  'time in new york',
+  'weather in ahmedabad',
+  'weather in mumbai',
+  '100 usd to inr',
+  '10 km to miles',
+  'timer 5 min',
+  'stopwatch',
+  'define serendipity',
+  'translate hello how are you to hindi',
+  'coffee shops near me',
+  'isro latest mission',
+  'james webb telescope discoveries',
+  'solar energy benefits',
+  'python list comprehension examples',
+  'typescript generics tutorial',
+  'indian railways pnr status',
+  'gujarat stepwells history',
+  'how photosynthesis works',
+  'healthy breakfast ideas',
+  'open source search engines',
+  'monsoon forecast india',
+];

@@ -585,7 +585,13 @@ export class SarvagyaDB {
     return config;
   }
 
-  public getOverview(options: { localIndexEnabled: boolean; tavilyConfigured: boolean; geminiConfigured: boolean; geminiModel: string }): AdminOverview {
+  public getOverview(options: {
+    localIndexEnabled: boolean;
+    tavilyConfigured: boolean;
+    youtubeConfigured: boolean;
+    geminiConfigured: boolean;
+    geminiModel: string;
+  }): AdminOverview {
     const docCount = (this.db.prepare('SELECT COUNT(*) AS c FROM documents WHERE dead = 0').get() as { c: number }).c;
     const cacheEntries = (this.db.prepare('SELECT COUNT(*) AS c FROM search_cache WHERE expires_at > ?').get(Date.now()) as { c: number }).c;
     const domainCount = (this.db.prepare('SELECT COUNT(*) AS c FROM domains').get() as { c: number }).c;
@@ -621,6 +627,7 @@ export class SarvagyaDB {
       feedbackDown: fbDown,
       pendingTakedowns: pendingTd,
       tavilyConfigured: options.tavilyConfigured,
+      youtubeConfigured: options.youtubeConfigured,
       geminiConfigured: options.geminiConfigured,
       geminiModel: options.geminiModel,
     };

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, RotateCcw, ThumbsDown, ThumbsUp } from 'lucide-react';
+import { Check, Copy, RotateCcw, Square, ThumbsDown, ThumbsUp, Volume2 } from 'lucide-react';
 import type { SourceResult } from '../lib/types';
 
 interface AiOverviewProps {
@@ -7,6 +7,7 @@ interface AiOverviewProps {
   answer: string;
   streaming: boolean;
   aiError?: string;
+  aiLatencyMs?: number;
   followUps: string[];
   sources: SourceResult[];
   cached: boolean;
@@ -17,10 +18,6 @@ interface AiOverviewProps {
   hideRetry?: boolean;
 }
 
-/**
- * Renders plain prose with clickable inline citation superscripts [1], [2].
- * Uses pure React nodes (zero raw HTML injection).
- */
 function renderWithCitations(
   text: string,
   sources: SourceResult[],
@@ -40,7 +37,6 @@ function renderWithCitations(
     const renderedParts = parts.map((part, pIdx) => {
       const m = part.match(/^\[(\d+)\]$/);
       if (!m) {
-        // Basic bold (**text**) rendering safely via React elements
         const boldParts = part.split(/(\*\*[^*]+\*\*)/g);
         return (
           <span key={`t-${pIdx}`}>
@@ -93,6 +89,7 @@ export function AiOverview({
   answer,
   streaming,
   aiError,
+  aiLatencyMs,
   followUps,
   sources,
   cached,
@@ -103,6 +100,7 @@ export function AiOverview({
   hideRetry = false,
 }: AiOverviewProps) {
   const [copied, setCopied] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   const [vote, setVote] = useState<'up' | 'down' | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
 
@@ -113,8 +111,24 @@ export function AiOverview({
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard unavailable
+      // ignore
     }
+  }
+
+  function handleReadAloud() {
+    if (!('speechSynthesis' in window) || !answer) return;
+    if (speaking) {
+      window.speechSynthesis.cancel();
+      setSpeaking(false);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const clean = answer.replace(/\[\d+\]/g, '').replace(/\*\*/g, '');
+    const utter = new SpeechSynthesisUtterance(clean);
+    utter.onend = () => setSpeaking(false);
+    utter.onerror = () => setSpeaking(false);
+    setSpeaking(true);
+    window.speechSynthesis.speak(utter);
   }
 
   async function sendFeedback(nextVote: 'up' | 'down') {
@@ -135,9 +149,7 @@ export function AiOverview({
     }
   }
 
-  if (!streaming && !answer && !aiError) {
-    return null;
-  }
+  if (!streaming && !answer && !aiError) return null;
 
   return (
     <section
@@ -152,8 +164,13 @@ export function AiOverview({
           {streaming && (
             <span className="text-[12px] text-[#9A7432] dark:text-[#C9A461]">Writing…</span>
           )}
+          {!streaming && typeof aiLatencyMs === 'number' && aiLatencyMs > 0 && (
+            <span className="text-[11.5px] text-[#8E8A82] dark:text-[#6E6D75] tabular-nums">
+              · {aiLatencyMs} ms
+            </span>
+          )}
           {!streaming && cached && (
-            <span className="text-[12px] text-[#8E8A82] dark:text-[#6E6D75]">· Cached</span>
+            <span className="text-[11.5px] text-[#8E8A82] dark:text-[#6E6D75]">· Cached</span>
           )}
         </div>
 
@@ -161,10 +178,24 @@ export function AiOverview({
           <div className="flex items-center gap-1">
             <button
               type="button"
+              onClick={handleReadAloud}
+              aria-label={speaking ? 'Stop reading' : 'Read aloud'}
+              title={speaking ? 'Stop reading' : 'Read aloud'}
+              className={`inline-flex items-center gap-1 px-2 py-1 text-[12px] transition-colors cursor-pointer ${
+                speaking
+                  ? 'text-[#9A7432] dark:text-[#C9A461]'
+                  : 'text-[#5C5A55] dark:text-[#9E9DA3] hover:text-[#141416] dark:hover:text-[#EDEDEF]'
+              }`}
+            >
+              {speaking ? <Square className="w-3 h-3 fill-current" /> : <Volume2 className="w-3.5 h-3.5" strokeWidth={1.6} />}
+              <span className="hidden sm:inline">{speaking ? 'Stop' : 'Listen'}</span>
+            </button>
+            <button
+              type="button"
               onClick={handleCopy}
               aria-label="Copy overview"
               title="Copy overview"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[12px] text-[#5C5A55] dark:text-[#9E9DA3] hover:text-[#141416] dark:hover:text-[#EDEDEF] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[12px] text-[#5C5A55] dark:text-[#9E9DA3] hover:text-[#141416] dark:hover:text-[#EDEDEF] transition-colors cursor-pointer"
             >
               {copied ? (
                 <>
@@ -182,7 +213,6 @@ export function AiOverview({
               type="button"
               onClick={() => sendFeedback('up')}
               aria-label="Helpful"
-              title="Helpful"
               className={`p-1.5 transition-colors cursor-pointer ${
                 vote === 'up'
                   ? 'text-[#9A7432] dark:text-[#C9A461]'
@@ -195,7 +225,6 @@ export function AiOverview({
               type="button"
               onClick={() => sendFeedback('down')}
               aria-label="Not helpful"
-              title="Not helpful"
               className={`p-1.5 transition-colors cursor-pointer ${
                 vote === 'down'
                   ? 'text-[#9A7432] dark:text-[#C9A461]'
@@ -238,19 +267,6 @@ export function AiOverview({
         </div>
       )}
 
-      {!streaming && aiError && answer && (
-        <div className="mt-4 flex items-center gap-3 text-[13px] text-[#9A7432] dark:text-[#C9A461]">
-          <span>{aiError}</span>
-          <button
-            type="button"
-            onClick={onRetry}
-            className="underline underline-offset-4 cursor-pointer"
-          >
-            Retry
-          </button>
-        </div>
-      )}
-
       {!streaming && feedbackError && (
         <p className="mt-2 text-[12px] text-[#9A7432] dark:text-[#C9A461]">{feedbackError}</p>
       )}
@@ -258,14 +274,14 @@ export function AiOverview({
       {!streaming && sources.length > 0 && citationsSummary && citationsSummary.validIndices.length > 0 && (
         <p className="mt-4 text-[12px] text-[#7A766E] dark:text-[#7E7D86]">
           Grounded in {citationsSummary.validIndices.length} of {sources.length} retrieved sources.
-          Verify dates and critical details against original links.
+          Verify dates and critical facts against original links.
         </p>
       )}
 
       {!streaming && followUps.length > 0 && (
         <div className="mt-6 pt-4 border-t border-[#ECE9E1] dark:border-[#1D1D21]">
           <p className="text-[11px] uppercase tracking-[0.14em] text-[#8E8A82] dark:text-[#6E6D75] mb-2.5">
-            Follow-up
+            People also ask
           </p>
           <div className="flex flex-col sm:flex-row sm:flex-wrap gap-x-6 gap-y-2">
             {followUps.map((fq, idx) => (

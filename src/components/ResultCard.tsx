@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { ArrowUpRight } from 'lucide-react';
+import { ArrowUpRight, Bookmark } from 'lucide-react';
+import { isBookmarked, toggleBookmark } from '../lib/bookmarks';
 import type { SourceResult } from '../lib/types';
 
 function DomainFavicon({ faviconUrl, domain }: { faviconUrl?: string; domain: string }) {
@@ -49,6 +50,7 @@ export function ResultCard({
   source: SourceResult;
   highlighted?: boolean;
 }) {
+  const [saved, setSaved] = useState(() => isBookmarked(source.url));
   const formattedDate = formatDate(source.publishedAt);
 
   return (
@@ -58,18 +60,42 @@ export function ResultCard({
         highlighted ? 'bg-[#9A7432]/[0.06] dark:bg-[#C9A461]/[0.07] -mx-3 px-3 rounded-md' : ''
       }`}
     >
-      <div className="flex items-center gap-2 text-[12px] text-[#6A6760] dark:text-[#8E8D96] mb-1.5 min-w-0">
-        <span className="font-mono text-[11px] text-[#9A7432] dark:text-[#C9A461] shrink-0">
-          [{source.index}]
-        </span>
-        <DomainFavicon faviconUrl={source.faviconUrl} domain={source.domain} />
-        <span className="truncate font-medium text-[#3D3B37] dark:text-[#C8C7CE]">
-          {source.domain}
-        </span>
-        {formattedDate && <span className="shrink-0">· {formattedDate}</span>}
-        {source.sourceOrigin === 'local' && (
-          <span className="shrink-0 text-[#9A7432] dark:text-[#C9A461]">· Local index</span>
-        )}
+      <div className="flex items-center justify-between gap-2 mb-1.5 min-w-0">
+        <div className="flex items-center gap-2 text-[12px] text-[#6A6760] dark:text-[#8E8D96] min-w-0">
+          <span className="font-mono text-[11px] text-[#9A7432] dark:text-[#C9A461] shrink-0">
+            [{source.index}]
+          </span>
+          <DomainFavicon faviconUrl={source.faviconUrl} domain={source.domain} />
+          <span className="truncate font-medium text-[#3D3B37] dark:text-[#C8C7CE]">
+            {source.domain}
+          </span>
+          {formattedDate && <span className="shrink-0">· {formattedDate}</span>}
+          {source.sourceOrigin === 'local' && (
+            <span className="shrink-0 text-[#9A7432] dark:text-[#C9A461]">· Local index</span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            const res = toggleBookmark({
+              url: source.url,
+              title: source.title,
+              domain: source.domain,
+              snippet: source.snippet,
+            });
+            setSaved(res.saved);
+          }}
+          aria-label={saved ? 'Remove bookmark' : 'Bookmark result'}
+          title={saved ? 'Bookmarked' : 'Save bookmark'}
+          className={`p-1 transition-colors cursor-pointer shrink-0 ${
+            saved
+              ? 'text-[#9A7432] dark:text-[#C9A461]'
+              : 'text-[#8E8A82] dark:text-[#5E5D66] hover:text-[#141416] dark:hover:text-[#EDEDEF]'
+          }`}
+        >
+          <Bookmark className="w-3.5 h-3.5" fill={saved ? 'currentColor' : 'none'} strokeWidth={1.7} />
+        </button>
       </div>
 
       <h3 className="font-serif text-[19px] sm:text-[20px] font-normal leading-[1.32] tracking-[-0.01em]">

@@ -1,5 +1,5 @@
 export type FileType = 'html' | 'pdf';
-export type SearchTab = 'all' | 'images' | 'videos' | 'news';
+export type SearchTab = 'all' | 'images' | 'videos' | 'news' | 'maps' | 'ai';
 export type DateFilter = 'any' | 'day' | 'week' | 'month' | 'year';
 
 export interface RankingConfig {
@@ -52,6 +52,7 @@ export interface SourceResult {
   imageUrl?: string;
   sourceOrigin: 'web' | 'local';
   score?: number;
+  rrfScore?: number;
 }
 
 export interface ImageResultItem {
@@ -65,9 +66,13 @@ export interface ImageResultItem {
 
 export interface VideoResultItem {
   id: string;
+  videoId?: string;
   title: string;
   url: string;
   domain: string;
+  channelTitle?: string;
+  duration?: string;
+  viewCount?: string;
   thumbnailUrl?: string;
   snippet: string;
   publishedAt?: string;
@@ -81,6 +86,36 @@ export interface NewsResultItem {
   snippet: string;
   publishedAt?: string;
   thumbnailUrl?: string;
+}
+
+export interface MapPlace {
+  id: string;
+  name: string;
+  displayName: string;
+  lat: number;
+  lon: number;
+  type?: string;
+  category?: string;
+  address?: Record<string, string>;
+}
+
+export interface KnowledgePanelData {
+  title: string;
+  subtitle?: string;
+  summary: string;
+  facts: Array<{ label: string; value: string }>;
+  sourceUrl?: string;
+  sourceDomain?: string;
+}
+
+export interface SetupServiceStatus {
+  id: string;
+  name: string;
+  envVar: string;
+  required: boolean;
+  status: 'ok' | 'missing' | 'invalid' | 'keyless';
+  message: string;
+  detail?: string;
 }
 
 export interface LinkEdge {
@@ -151,14 +186,23 @@ export interface SearchMetaPayload {
   detectedStyle: string;
   totalResults: number;
   latencyMs: number;
+  resultsLatencyMs: number;
+  aiLatencyMs?: number;
   cached: boolean;
-  searchProvider: 'tavily' | 'local-only' | 'none';
+  isLiveQuery?: boolean;
+  isPlaceQuery?: boolean;
+  placeQuery?: string;
+  searchProvider: 'tavily' | 'youtube' | 'local-only' | 'none';
   searchError?: string;
+  videoError?: string;
   instantAnswer: InstantAnswer | null;
   sources: SourceResult[];
   images: ImageResultItem[];
   videos: VideoResultItem[];
   news: NewsResultItem[];
+  knowledgePanel?: KnowledgePanelData | null;
+  relatedSearches?: string[];
+  peopleAlsoAsk?: string[];
 }
 
 export interface UserProfile {
@@ -174,6 +218,15 @@ export interface LocalHistoryEntry {
   query: string;
   tab: SearchTab;
   timestamp: string;
+}
+
+export interface BookmarkEntry {
+  id: string;
+  url: string;
+  title: string;
+  domain: string;
+  snippet?: string;
+  savedAt: string;
 }
 
 export interface AdminOverview {
@@ -193,6 +246,7 @@ export interface AdminOverview {
   feedbackDown: number;
   pendingTakedowns: number;
   tavilyConfigured: boolean;
+  youtubeConfigured: boolean;
   geminiConfigured: boolean;
   geminiModel: string;
 }

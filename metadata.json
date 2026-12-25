@@ -1,6 +1,6 @@
 {
   "name": "Sarvagya",
-  "description": "Live web search with streamed AI Overviews, clickable numbered citations, and full support for any language or script.",
-  "requestFramePermissions": [],
+  "description": "Live web search with streamed AI Overviews, verifiable citations, YouTube videos, OpenStreetMap maps, voice transcription, image search, and instant live answers in any language.",
+  "requestFramePermissions": ["microphone", "geolocation"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
