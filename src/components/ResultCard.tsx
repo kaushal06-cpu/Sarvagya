@@ -73,6 +73,9 @@ export function ResultCard({
           {source.sourceOrigin === 'local' && (
             <span className="shrink-0 text-[#9A7432] dark:text-[#C9A461]">· Local index</span>
           )}
+          {source.sourceOrigin === 'wikipedia' && (
+            <span className="shrink-0 text-[#9A7432] dark:text-[#C9A461]">· Wikipedia fallback</span>
+          )}
         </div>
 
         <button

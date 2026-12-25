@@ -1,5 +1,5 @@
-import { getGeminiModel } from './gemini';
-import type { SetupServiceStatus } from '../src/lib/types';
+import { getGeminiFallbackModel, getGeminiModel, probeGeminiKey } from './gemini';
+import type { SetupKeyTestResult, SetupServiceStatus } from '../src/lib/types';
 
 function checkKeyFormat(name: string, value: string | undefined): 'ok' | 'missing' | 'invalid' {
   const trimmed = value?.trim() || '';
@@ -34,13 +34,14 @@ export function getSetupStatuses(): SetupServiceStatus[] {
       envVar: 'GEMINI_API_KEY',
       required: true,
       status: geminiStatus,
+      testable: true,
       message:
         geminiStatus === 'ok'
-          ? 'Configured on server for AI Overviews, query understanding, AI Mode, mic transcription, image search, and translation.'
+          ? 'Configured on server for AI Overviews, query understanding, AI Mode, mic transcription, image search, and translation. Auto-falls back if primary times out.'
           : geminiStatus === 'missing'
             ? 'Missing. Add GEMINI_API_KEY to your server environment or Secrets.'
             : 'Value looks invalid or placeholder. Replace GEMINI_API_KEY with a valid key.',
-      detail: `Model: ${getGeminiModel()}`,
+      detail: `Primary: ${getGeminiModel()} · Fallback: ${getGeminiFallbackModel()}`,
     },
     {
       id: 'tavily',
@@ -48,12 +49,13 @@ export function getSetupStatuses(): SetupServiceStatus[] {
       envVar: 'TAVILY_API_KEY',
       required: true,
       status: tavilyStatus,
+      testable: true,
       message:
         tavilyStatus === 'ok'
-          ? 'Configured on server for live web, image, and news results (1 query by default to save credits).'
+          ? 'Configured on server for live web, image, and news results (1 query by default to save credits). Falls back to Wikipedia if out of quota or unreachable.'
           : tavilyStatus === 'missing'
-            ? 'Missing. Add TAVILY_API_KEY to enable live web, image, and news search.'
-            : 'Value looks invalid (expected a key starting with tvly-). Verify TAVILY_API_KEY.',
+            ? 'Missing. Searches automatically fall back to limited Wikipedia results until TAVILY_API_KEY is added.'
+            : 'Value looks invalid (expected a key starting with tvly-). Searches fall back to Wikipedia until fixed.',
     },
     {
       id: 'youtube',
@@ -61,6 +63,7 @@ export function getSetupStatuses(): SetupServiceStatus[] {
       envVar: 'YOUTUBE_API_KEY',
       required: false,
       status: youtubeStatus,
+      testable: true,
       message:
         youtubeStatus === 'ok'
           ? 'Configured on server for Videos tab with thumbnails, durations, channels, dates, and cached in-app player.'
@@ -74,6 +77,7 @@ export function getSetupStatuses(): SetupServiceStatus[] {
       envVar: 'SARVAGYA_ADMIN_PASSCODE',
       required: false,
       status: adminStatus,
+      testable: false,
       message:
         adminStatus === 'ok'
           ? 'Configured. Admin Console is protected by your environment passcode.'
@@ -82,11 +86,21 @@ export function getSetupStatuses(): SetupServiceStatus[] {
             : 'Passcode is too short (use at least 6 characters, 12+ recommended).',
     },
     {
+      id: 'wikipedia',
+      name: 'Wikipedia Search API (Fallback)',
+      envVar: 'No key required',
+      required: false,
+      status: 'keyless',
+      testable: true,
+      message: 'Ready. Automatically serves clearly labelled limited results (English, Hindi, Gujarati) when Tavily is missing, invalid, or out of quota.',
+    },
+    {
       id: 'open-meteo',
       name: 'Open-Meteo Weather',
       envVar: 'No key required',
       required: false,
       status: 'keyless',
+      testable: true,
       message: 'Ready. Provides live weather forecasts and geocoding for city time lookups.',
     },
     {
@@ -95,6 +109,7 @@ export function getSetupStatuses(): SetupServiceStatus[] {
       envVar: 'No key required',
       required: false,
       status: 'keyless',
+      testable: true,
       message: 'Ready. Provides live ECB-referenced currency conversion rates.',
     },
     {
@@ -103,9 +118,206 @@ export function getSetupStatuses(): SetupServiceStatus[] {
       envVar: 'NOMINATIM_CONTACT_EMAIL (optional)',
       required: false,
       status: 'keyless',
+      testable: true,
       message: 'Ready. Rate-limited to max 1 request/sec on submit only, with OSM attribution.',
     },
   ];
+}
+
+export async function testSetupService(serviceId: string): Promise<SetupKeyTestResult> {
+  const checkedAt = new Date().toISOString();
+  const start = Date.now();
+
+  try {
+    if (serviceId === 'gemini') {
+      const probe = await probeGeminiKey();
+      return { id: serviceId, ...probe, checkedAt };
+    }
+
+    if (serviceId === 'tavily') {
+      const key = process.env.TAVILY_API_KEY?.trim() || '';
+      if (!key) {
+        return {
+          id: serviceId,
+          ok: false,
+          latencyMs: 0,
+          message: 'TAVILY_API_KEY is not set on the server. Searches fall back to Wikipedia.',
+          checkedAt,
+        };
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const res = await fetch('https://api.tavily.com/search', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${key}`,
+          },
+          body: JSON.stringify({
+            query: 'wikipedia',
+            max_results: 1,
+            search_depth: 'basic',
+            include_answer: false,
+          }),
+          signal: ctrl.signal,
+        });
+        const latencyMs = Date.now() - start;
+        if (res.ok) {
+          return {
+            id: serviceId,
+            ok: true,
+            latencyMs,
+            message: `Tavily responded with HTTP ${res.status} (${latencyMs} ms). Key is valid.`,
+            checkedAt,
+          };
+        }
+        let upstreamMsg = '';
+        try {
+          const errBody = (await res.json()) as { detail?: { error?: string }; error?: string; message?: string };
+          upstreamMsg = errBody.detail?.error || errBody.error || errBody.message || '';
+        } catch {
+          // ignore non-JSON body
+        }
+        return {
+          id: serviceId,
+          ok: false,
+          latencyMs,
+          message:
+            res.status === 401 || res.status === 403
+              ? `Invalid or unauthorized key (HTTP ${res.status})${upstreamMsg ? `: ${upstreamMsg}` : ''}.`
+              : res.status === 429
+                ? `Quota or rate limit exceeded (HTTP 429)${upstreamMsg ? `: ${upstreamMsg}` : ''}.`
+                : `Tavily returned HTTP ${res.status}${upstreamMsg ? `: ${upstreamMsg}` : ''}.`,
+          checkedAt,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (serviceId === 'youtube') {
+      const key = process.env.YOUTUBE_API_KEY?.trim() || '';
+      if (!key) {
+        return {
+          id: serviceId,
+          ok: false,
+          latencyMs: 0,
+          message: 'YOUTUBE_API_KEY is not set on the server.',
+          checkedAt,
+        };
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const url = new URL('https://www.googleapis.com/youtube/v3/search');
+        url.searchParams.set('part', 'snippet');
+        url.searchParams.set('q', 'space');
+        url.searchParams.set('type', 'video');
+        url.searchParams.set('maxResults', '1');
+        url.searchParams.set('key', key);
+        const res = await fetch(url.toString(), { signal: ctrl.signal });
+        const latencyMs = Date.now() - start;
+        if (res.ok) {
+          return {
+            id: serviceId,
+            ok: true,
+            latencyMs,
+            message: `YouTube Data API responded with HTTP ${res.status} (${latencyMs} ms). Key is valid.`,
+            checkedAt,
+          };
+        }
+        let reason = '';
+        try {
+          const data = (await res.json()) as { error?: { message?: string } };
+          reason = data.error?.message || '';
+        } catch {
+          // ignore
+        }
+        return {
+          id: serviceId,
+          ok: false,
+          latencyMs,
+          message: `YouTube API returned HTTP ${res.status}${reason ? `: ${reason.slice(0, 160)}` : ''}.`,
+          checkedAt,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (serviceId === 'wikipedia') {
+      const { getWikimediaUserAgent } = await import('./wikipedia');
+      const res = await fetch(
+        'https://api.wikimedia.org/core/v1/wikipedia/en/search/page?q=Gujarat&limit=1',
+        { headers: { 'User-Agent': getWikimediaUserAgent(), Accept: 'application/json' } },
+      );
+      const latencyMs = Date.now() - start;
+      return {
+        id: serviceId,
+        ok: res.ok,
+        latencyMs,
+        message: res.ok
+          ? `Wikipedia API reachable (${latencyMs} ms). Fallback ready.`
+          : `Wikipedia API returned HTTP ${res.status}.`,
+        checkedAt,
+      };
+    }
+
+    if (serviceId === 'open-meteo') {
+      const res = await fetch('https://api.open-meteo.com/v1/forecast?latitude=23.02&longitude=72.57&current=temperature_2m');
+      const latencyMs = Date.now() - start;
+      return {
+        id: serviceId,
+        ok: res.ok,
+        latencyMs,
+        message: res.ok ? `Open-Meteo reachable (${latencyMs} ms).` : `Open-Meteo returned HTTP ${res.status}.`,
+        checkedAt,
+      };
+    }
+
+    if (serviceId === 'frankfurter') {
+      const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=INR');
+      const latencyMs = Date.now() - start;
+      return {
+        id: serviceId,
+        ok: res.ok,
+        latencyMs,
+        message: res.ok ? `Frankfurter reachable (${latencyMs} ms).` : `Frankfurter returned HTTP ${res.status}.`,
+        checkedAt,
+      };
+    }
+
+    if (serviceId === 'nominatim') {
+      const res = await fetch('https://nominatim.openstreetmap.org/status.php?format=json', {
+        headers: { 'User-Agent': 'SarvagyaSearch/3.0 (https://openstreetmap.org)' },
+      });
+      const latencyMs = Date.now() - start;
+      return {
+        id: serviceId,
+        ok: res.ok,
+        latencyMs,
+        message: res.ok ? `OpenStreetMap Nominatim reachable (${latencyMs} ms).` : `Nominatim returned HTTP ${res.status}.`,
+        checkedAt,
+      };
+    }
+
+    return {
+      id: serviceId,
+      ok: false,
+      latencyMs: 0,
+      message: 'Unknown service id.',
+      checkedAt,
+    };
+  } catch (err) {
+    return {
+      id: serviceId,
+      ok: false,
+      latencyMs: Date.now() - start,
+      message: err instanceof Error ? err.message : 'Live connectivity test failed.',
+      checkedAt,
+    };
+  }
 }
 
 export function logStartupKeySummary(): void {
@@ -113,5 +325,7 @@ export function logStartupKeySummary(): void {
   const lines = statuses
     .filter((s) => s.status !== 'keyless')
     .map((s) => `${s.envVar}=${s.status.toUpperCase()}`);
-  console.log(`[Sarvagya startup] ${lines.join(' | ')} | GEMINI_MODEL=${getGeminiModel()}`);
+  console.log(
+    `[Sarvagya startup] ${lines.join(' | ')} | GEMINI_MODEL=${getGeminiModel()} | FALLBACK=${getGeminiFallbackModel()}`,
+  );
 }

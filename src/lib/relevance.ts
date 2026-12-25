@@ -83,6 +83,44 @@ export function isResultRelevant(
 }
 
 /**
+ * Strips common romanized Hinglish/Indic/English question filler words so a raw query
+ * produces clean keywords for Wikipedia/fallback search even when Gemini rewrite is unavailable.
+ */
+export function stripHinglishFiller(rawQuery: string): string {
+  const cleaned = rawQuery
+    .normalize('NFC')
+    .replace(/[?!.,;:"'()]+/g, ' ')
+    .split(/\s+/)
+    .filter((w) => {
+      if (!w) return false;
+      return !COMMON_NOISE_WORDS.has(w.toLowerCase());
+    })
+    .join(' ')
+    .trim();
+  return cleaned || rawQuery.trim();
+}
+
+/**
+ * Filters candidate results against ALL query forms (original + rewritten queries).
+ * A result is kept if it is relevant to the original query OR any rewritten query —
+ * fixing Hinglish, Hindi, and Gujarati queries where English/cross-lingual results
+ * match the rewritten intent rather than the original romanized tokens.
+ */
+export function filterRelevantResults(
+  sources: SourceResult[],
+  queryCandidates: string[],
+): SourceResult[] {
+  const termSets = queryCandidates
+    .map((q) => extractSignificantTerms(q))
+    .filter((t) => t.length > 0);
+  if (termSets.length === 0) return sources;
+
+  return sources.filter((s) =>
+    termSets.some((terms) => isResultRelevant(terms, s.title, s.snippet, s.url, s.score)),
+  );
+}
+
+/**
  * Extracts all numeric bracket citations like [1], [2] from an AI Overview
  * and verifies that every cited index corresponds to a real retrieved source.
  */

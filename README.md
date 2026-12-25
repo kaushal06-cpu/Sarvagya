@@ -72,7 +72,7 @@ Sarvagya is a quiet, editorial web search engine with live web retrieval (**Tavi
 - `/server/nominatim.ts` — Rate-limited Nominatim proxy (max 1 req/sec) and OSRM route helper.
 - `/server/instant.ts` — Open-Meteo, Frankfurter, and Free Dictionary live integrations.
 - `/server/gemini.ts` — Server-only `@google/genai` client (`gemini-helium` for reasoning/chat, `gemini-3.5-transcribe` & `gemini-3.8-flash-lite-tts` on `v1beta`).
-- `/src/components/LogoConcepts.tsx` — Three custom hand-refined SVG wordmark & monogram concepts pending final selection.
+- `/src/components/BrandMark.tsx` — Permanent **Folio S** monogram and wordmark paired with matching SVG favicons and PWA icons.
 - `/docker-stack/` — Reference blueprint for scaling later with OpenSearch, PostgreSQL, Redis, FastAPI, and Scrapy.
 
 ## Known Limitations

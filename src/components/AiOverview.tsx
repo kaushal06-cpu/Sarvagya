@@ -16,6 +16,8 @@ interface AiOverviewProps {
   onFollowUpClick: (question: string) => void;
   onRetry: () => void;
   hideRetry?: boolean;
+  modelUsed?: string;
+  fallbackNotice?: string;
 }
 
 function renderWithCitations(
@@ -98,6 +100,8 @@ export function AiOverview({
   onFollowUpClick,
   onRetry,
   hideRetry = false,
+  modelUsed,
+  fallbackNotice,
 }: AiOverviewProps) {
   const [copied, setCopied] = useState(false);
   const [speaking, setSpeaking] = useState(false);
@@ -172,6 +176,11 @@ export function AiOverview({
           {!streaming && cached && (
             <span className="text-[11.5px] text-[#8E8A82] dark:text-[#6E6D75]">· Cached</span>
           )}
+          {!streaming && modelUsed && (
+            <span className="hidden sm:inline font-mono text-[11px] text-[#8E8A82] dark:text-[#6E6D75]">
+              · {modelUsed}
+            </span>
+          )}
         </div>
 
         {!streaming && answer && (
@@ -236,6 +245,12 @@ export function AiOverview({
           </div>
         )}
       </div>
+
+      {fallbackNotice && (
+        <p className="mb-3 text-[12.5px] leading-relaxed text-[#7A766E] dark:text-[#8E8D96]">
+          {fallbackNotice}
+        </p>
+      )}
 
       {aiError && !answer && (
         <div className="flex flex-wrap items-center justify-between gap-4 py-3 text-[14px] text-[#5C5A55] dark:text-[#A9A8B0]">

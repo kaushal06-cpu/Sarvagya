@@ -17,12 +17,8 @@ import { AiModePanel } from './components/AiModePanel';
 import { AiOverview } from './components/AiOverview';
 import { BookmarksPage } from './components/BookmarksPage';
 import { HistoryPage } from './components/HistoryPage';
+import { SarvagyaWordmark } from './components/BrandMark';
 import { InstantWidgetBar } from './components/InstantWidgets';
-import {
-  LogoConceptsPage,
-  SarvagyaWordmark,
-  type LogoConceptId,
-} from './components/LogoConcepts';
 import { MapsView } from './components/MapsView';
 import { ImagesGrid, NewsList, VideosGrid } from './components/MediaViews';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
@@ -46,7 +42,6 @@ type AppView =
   | 'history'
   | 'bookmarks'
   | 'setup'
-  | 'logos'
   | 'privacy'
   | 'takedown'
   | 'admin';
@@ -60,20 +55,8 @@ const TABS: Array<{ id: SearchTab; label: string }> = [
   { id: 'ai', label: 'AI Mode' },
 ];
 
-const LOGO_STORAGE_KEY = 'sarvagya_logo_preview';
-
 function getInitialTheme(): 'dark' | 'light' {
   return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
-}
-
-function getInitialLogoConcept(): LogoConceptId {
-  try {
-    const saved = window.localStorage.getItem(LOGO_STORAGE_KEY);
-    if (saved === 'folio' || saved === 'shirorekha' || saved === 'axis') return saved;
-  } catch {
-    // ignore
-  }
-  return 'folio';
 }
 
 function parseRouteFromUrl(): { view: AppView; q: string; tab: SearchTab; date: DateFilter } {
@@ -98,7 +81,6 @@ function parseRouteFromUrl(): { view: AppView; q: string; tab: SearchTab; date: 
   if (viewParam === 'history') return { view: 'history', q, tab, date };
   if (viewParam === 'bookmarks') return { view: 'bookmarks', q, tab, date };
   if (viewParam === 'setup') return { view: 'setup', q, tab, date };
-  if (viewParam === 'logos') return { view: 'logos', q, tab, date };
   if (viewParam === 'privacy') return { view: 'privacy', q, tab, date };
   if (viewParam === 'takedown') return { view: 'takedown', q, tab, date };
   if (viewParam === 'admin') return { view: 'admin', q, tab, date };
@@ -115,7 +97,6 @@ export default function App() {
   const [dateFilter, setDateFilter] = useState<DateFilter>(initial.date);
 
   const [theme, setTheme] = useState<'dark' | 'light'>(getInitialTheme);
-  const [logoConcept, setLogoConcept] = useState<LogoConceptId>(getInitialLogoConcept);
 
   const [user, setUser] = useState<UserProfile | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -132,6 +113,8 @@ export default function App() {
   const [aiStreaming, setAiStreaming] = useState(false);
   const [aiError, setAiError] = useState<string | undefined>(undefined);
   const [aiLatencyMs, setAiLatencyMs] = useState<number | undefined>(undefined);
+  const [aiModelUsed, setAiModelUsed] = useState<string | undefined>(undefined);
+  const [aiFallbackNotice, setAiFallbackNotice] = useState<string | undefined>(undefined);
   const [streamError, setStreamError] = useState<string | undefined>(undefined);
   const [followUps, setFollowUps] = useState<string[]>([]);
   const [relatedSearches, setRelatedSearches] = useState<string[]>([]);
@@ -235,6 +218,8 @@ export default function App() {
       setAiStreaming(nextTab === 'all');
       setAiError(undefined);
       setAiLatencyMs(undefined);
+      setAiModelUsed(undefined);
+      setAiFallbackNotice(undefined);
       setFollowUps([]);
       setRelatedSearches([]);
       setKnowledgePanel(null);
@@ -257,6 +242,7 @@ export default function App() {
         try {
           const payload = JSON.parse((evt as MessageEvent).data) as SearchMetaPayload;
           setMeta(payload);
+          if (payload.aiFallbackNotice) setAiFallbackNotice(payload.aiFallbackNotice);
           setLoadingMeta(false);
         } catch {
           setLoadingMeta(false);
@@ -307,6 +293,8 @@ export default function App() {
             rewrittenQueries?: string[];
             citationsValid?: { validIndices: number[]; invalidIndices: number[]; citationCount: number };
             aiLatencyMs?: number;
+            aiModelUsed?: string;
+            aiFallbackNotice?: string;
             answer?: string;
           };
           if (typeof payload.answer === 'string' && payload.answer.length > 0) {
@@ -317,6 +305,8 @@ export default function App() {
           setKnowledgePanel(payload.knowledgePanel ?? null);
           setCitationsSummary(payload.citationsValid ?? null);
           if (typeof payload.aiLatencyMs === 'number') setAiLatencyMs(payload.aiLatencyMs);
+          if (payload.aiModelUsed) setAiModelUsed(payload.aiModelUsed);
+          if (payload.aiFallbackNotice) setAiFallbackNotice(payload.aiFallbackNotice);
           if (payload.rewrittenQueries) {
             setMeta((prev) =>
               prev ? { ...prev, rewrittenQueries: payload.rewrittenQueries! } : prev,
@@ -410,15 +400,6 @@ export default function App() {
     setTheme(next);
   }
 
-  function handlePreviewLogo(id: LogoConceptId) {
-    setLogoConcept(id);
-    try {
-      window.localStorage.setItem(LOGO_STORAGE_KEY, id);
-    } catch {
-      // ignore
-    }
-  }
-
   function handleCitationClick(index: number) {
     const el = document.getElementById(`source-${index}`);
     if (el) {
@@ -456,7 +437,7 @@ export default function App() {
               className="shrink-0 cursor-pointer focus:outline-none"
               aria-label="Sarvagya home"
             >
-              <SarvagyaWordmark concept={logoConcept} size="sm" />
+              <SarvagyaWordmark size="sm" />
             </button>
           )}
 
@@ -504,15 +485,6 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => navigateTo('logos')}
-              className={`hidden sm:inline hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer whitespace-nowrap ${
-                view === 'logos' ? 'text-[#9A7432] dark:text-[#C9A461] font-medium' : ''
-              }`}
-            >
-              Logos
-            </button>
-            <button
-              type="button"
               onClick={toggleTheme}
               aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
               className="p-1.5 hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer"
@@ -549,7 +521,7 @@ export default function App() {
         {view === 'home' && (
           <main className="mx-auto max-w-2xl px-4 sm:px-6 pt-20 sm:pt-28 pb-20 flex flex-col items-center animate-fade-up">
             <div className="mb-10 text-center">
-              <SarvagyaWordmark concept={logoConcept} size="xl" />
+              <SarvagyaWordmark size="xl" />
               <p className="mt-4 text-[14.5px] text-[#6A6760] dark:text-[#8E8D96] tracking-[0.01em]">
                 Quiet, cited web search for every script and voice.
               </p>
@@ -627,14 +599,6 @@ export default function App() {
                 </ul>
               </div>
             )}
-
-            <button
-              type="button"
-              onClick={() => navigateTo('logos')}
-              className="mt-12 text-[12.5px] text-[#7A766E] dark:text-[#7E7D86] hover:text-[#9A7432] dark:hover:text-[#C9A461] underline decoration-[#DFDBD2] dark:decoration-[#2A2A30] underline-offset-4 cursor-pointer"
-            >
-              Review 3 logo concepts &amp; pick your favorite
-            </button>
           </main>
         )}
 
@@ -770,6 +734,26 @@ export default function App() {
                   </div>
                 )}
 
+                {!loadingMeta && meta?.searchProvider === 'wikipedia-fallback' && meta.fallbackReason && (
+                  <div className="mb-6 py-3.5 border-y border-[#9A7432]/40 dark:border-[#C9A461]/35 flex flex-wrap items-center justify-between gap-4">
+                    <div className="max-w-2xl">
+                      <p className="text-[11px] uppercase tracking-[0.16em] text-[#9A7432] dark:text-[#C9A461] mb-1">
+                        Limited results · Wikipedia fallback
+                      </p>
+                      <p className="text-[13.5px] leading-relaxed text-[#524F49] dark:text-[#A9A8B0]">
+                        {meta.fallbackReason}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => navigateTo('setup')}
+                      className="px-3 py-1.5 text-[12.5px] border border-[#DFDBD2] dark:border-[#2A2A30] hover:border-[#9A7432] dark:hover:border-[#C9A461] cursor-pointer"
+                    >
+                      Setup status
+                    </button>
+                  </div>
+                )}
+
                 {!loadingMeta && tab === 'videos' && meta?.videoError && (
                   <div className="mb-6 py-4 border-y border-[#E5E2DC] dark:border-[#242428] flex flex-wrap items-center justify-between gap-4">
                     <div className="max-w-2xl">
@@ -823,6 +807,8 @@ export default function App() {
                                 onFollowUpClick={(q) => runSearch(q, 'all', 'any')}
                                 onRetry={() => runSearch(activeQuery, tab, dateFilter, true)}
                                 hideRetry={Boolean(meta.searchError)}
+                                modelUsed={aiModelUsed}
+                                fallbackNotice={aiFallbackNotice}
                               />
                             </div>
                           )}
@@ -929,13 +915,6 @@ export default function App() {
         )}
         {view === 'bookmarks' && <BookmarksPage />}
         {view === 'setup' && <SetupStatusPage onBackHome={() => navigateTo('home')} />}
-        {view === 'logos' && (
-          <LogoConceptsPage
-            activeConcept={logoConcept}
-            onPreviewConcept={handlePreviewLogo}
-            onBackHome={() => navigateTo('home')}
-          />
-        )}
         {view === 'privacy' && <PrivacyPage />}
         {view === 'takedown' && <TakedownPage />}
         {view === 'admin' && <AdminConsole />}
@@ -959,9 +938,6 @@ export default function App() {
             </button>
             <button type="button" onClick={() => navigateTo('bookmarks')} className="hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer">
               Bookmarks
-            </button>
-            <button type="button" onClick={() => navigateTo('logos')} className="hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer">
-              Logos
             </button>
             <button type="button" onClick={() => navigateTo('history')} className="hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer">
               History

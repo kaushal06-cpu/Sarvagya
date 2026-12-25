@@ -6,8 +6,10 @@ import { computeInstantAnswer, parseQuery } from './queryParser';
 import {
   deduplicateAndCapSources,
   extractSignificantTerms,
+  filterRelevantResults,
   isNonsenseQuery,
   isResultRelevant,
+  stripHinglishFiller,
   stripInvalidCitations,
   validateCitations,
 } from './relevance';
@@ -333,4 +335,35 @@ test('Instant answer detector handles clock (EN/Hinglish/HI/GU), weather, curren
   assert.deepEqual(detectInstantWidgetIntent('stopwatch'), { kind: 'stopwatch' });
   assert.equal(detectInstantWidgetIntent('how does CRISPR gene editing work'), null);
 });
+
+test('Hinglish and non-English results survive relevance filtering via rewritten queries', () => {
+  assert.equal(stripHinglishFiller('rani ki vav ka itihas kya hai?'), 'rani vav itihas');
+  const candidates: SourceResult[] = [
+    {
+      index: 1,
+      id: 'w1',
+      title: 'Rani ki Vav — Stepwell Architecture & History',
+      url: 'https://en.wikipedia.org/wiki/Rani_ki_Vav',
+      domain: 'en.wikipedia.org',
+      snippet: 'UNESCO World Heritage stepwell in Patan, Gujarat built in the 11th century.',
+      sourceOrigin: 'web',
+    },
+    {
+      index: 2,
+      id: 'w2',
+      title: 'Sourdough Bread Baking Guide',
+      url: 'https://baking.example/bread',
+      domain: 'baking.example',
+      snippet: 'Flour, yeast, and water hydration tips.',
+      sourceOrigin: 'web',
+    },
+  ];
+  const kept = filterRelevantResults(candidates, [
+    'पाटण की बावड़ी का इतिहास',
+    'Rani ki Vav stepwell history',
+  ]);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].id, 'w1');
+});
+
 

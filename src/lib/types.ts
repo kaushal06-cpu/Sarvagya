@@ -50,7 +50,7 @@ export interface SourceResult {
   publishedAt?: string;
   faviconUrl?: string;
   imageUrl?: string;
-  sourceOrigin: 'web' | 'local';
+  sourceOrigin: 'web' | 'local' | 'wikipedia';
   score?: number;
   rrfScore?: number;
 }
@@ -116,6 +116,17 @@ export interface SetupServiceStatus {
   status: 'ok' | 'missing' | 'invalid' | 'keyless';
   message: string;
   detail?: string;
+  testable?: boolean;
+}
+
+export interface SetupKeyTestResult {
+  id: string;
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  detail?: string;
+  fallbackOk?: boolean;
+  checkedAt: string;
 }
 
 export interface LinkEdge {
@@ -192,9 +203,12 @@ export interface SearchMetaPayload {
   isLiveQuery?: boolean;
   isPlaceQuery?: boolean;
   placeQuery?: string;
-  searchProvider: 'tavily' | 'youtube' | 'local-only' | 'none';
+  searchProvider: 'tavily' | 'youtube' | 'wikipedia-fallback' | 'local-only' | 'none';
+  fallbackReason?: string;
   searchError?: string;
   videoError?: string;
+  aiModelUsed?: string;
+  aiFallbackNotice?: string;
   instantAnswer: InstantAnswer | null;
   sources: SourceResult[];
   images: ImageResultItem[];

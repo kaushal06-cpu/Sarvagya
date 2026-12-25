@@ -21,14 +21,14 @@ import {
   reverseGeocodeNominatim,
   searchNominatimPlaces,
 } from './server/nominatim';
-import { getSetupStatuses, logStartupKeySummary } from './server/setup';
+import { getSetupStatuses, logStartupKeySummary, testSetupService } from './server/setup';
 import { isTavilyConfigured, searchTavilyOne } from './server/tavily';
+import { searchWikipediaFallback } from './server/wikipedia';
 import { isYouTubeConfigured, searchYouTubeVideos } from './server/youtube';
 import { computeInstantAnswer } from './src/lib/queryParser';
 import {
-  extractSignificantTerms,
+  filterRelevantResults,
   isNonsenseQuery,
-  isResultRelevant,
   stripInvalidCitations,
   validateCitations,
 } from './src/lib/relevance';
@@ -277,6 +277,17 @@ async function createApp() {
     });
   });
 
+  app.post('/api/setup/test', writeLimiter, async (req, res) => {
+    const serviceId = typeof req.body?.serviceId === 'string' ? req.body.serviceId.trim() : '';
+    const allowed = new Set(['gemini', 'tavily', 'youtube', 'wikipedia', 'open-meteo', 'frankfurter', 'nominatim']);
+    if (!allowed.has(serviceId)) {
+      res.status(400).json({ error: 'Unknown service id.' });
+      return;
+    }
+    const result = await testSetupService(serviceId);
+    res.json(result);
+  });
+
   // Never expose other visitors' query logs as suggestions
   app.get('/api/suggest', (_req, res) => {
     res.json({ suggestions: [] });
@@ -422,7 +433,12 @@ async function createApp() {
       // SPEED: Launch original Tavily query (1 query by default to save credits!)
       // and conditionally run Gemini rewrite IN PARALLEL only when useful.
       const wantRewrite = shouldRewriteQuery(rawQuery) && isGeminiConfigured();
-      const rewritePromise = wantRewrite
+      const rewritePromise: Promise<{
+        rewrittenQueries: string[];
+        detectedStyle: string;
+        modelUsed?: string;
+        fallbackNotice?: string;
+      }> = wantRewrite
         ? rewriteQueryWithGemini(rawQuery)
         : Promise.resolve({ rewrittenQueries: [rawQuery], detectedStyle: 'same as user' });
 
@@ -434,44 +450,79 @@ async function createApp() {
         abortController.signal,
       );
 
-      // Show web results immediately as soon as the primary Tavily call completes
       const primaryBundle = await primaryTavilyPromise;
       const localSources: SourceResult[] =
         ENABLE_LOCAL_INDEX && tab === 'all' ? db.searchLocalIndex(rawQuery, 4) : [];
 
-      const rankLists: SourceResult[][] = [primaryBundle.sources];
-      if (localSources.length > 0) rankLists.push(localSources);
+      // Always await parallel rewrite before filtering or falling back so Hinglish and
+      // non-English queries keep strong cross-lingual matches.
+      const rewriteResult = await rewritePromise;
+      const queryCandidates = Array.from(new Set([rawQuery, ...rewriteResult.rewrittenQueries]));
+      const detectedStyle = rewriteResult.detectedStyle;
 
-      const significanceTerms = extractSignificantTerms(rawQuery);
-      const filteredPrimary = primaryBundle.sources.filter((s) =>
-        isResultRelevant(significanceTerms, s.title, s.snippet, s.url, s.score),
-      );
-      const initialSources = mergeWithRRF(
-        filteredPrimary.length > 0 ? [filteredPrimary, localSources] : rankLists,
+      const filteredPrimary = filterRelevantResults(primaryBundle.sources, queryCandidates);
+      let combinedSources = mergeWithRRF(
+        filteredPrimary.length > 0 ? [filteredPrimary, localSources] : [primaryBundle.sources, localSources],
         rawQuery,
         { maxPerDomain: 3, maxResults: 12 },
       );
 
-      const resultsLatencyMs = Date.now() - startTime;
-      const searchProvider: SearchMetaPayload['searchProvider'] =
-        primaryBundle.sources.length > 0 || primaryBundle.images.length > 0 || !primaryBundle.error
+      let combinedImages = primaryBundle.images;
+      let searchProvider: SearchMetaPayload['searchProvider'] =
+        combinedSources.length > 0 || combinedImages.length > 0 || !primaryBundle.error
           ? 'tavily'
           : localSources.length > 0
             ? 'local-only'
             : 'none';
+      let fallbackReason: string | undefined;
+      let effectiveSearchError = primaryBundle.error;
 
+      // NEVER AN EMPTY SEARCH: When Tavily is missing, invalid, out of quota, errored,
+      // or returned zero results, fall back to the free Wikipedia Search API (EN/HI/GU)
+      // clearly labelled as limited results.
+      const needsWikiFallback =
+        tab !== 'news'
+          ? Boolean(primaryBundle.error) || (tab === 'images' ? combinedImages.length === 0 : combinedSources.length === 0)
+          : Boolean(primaryBundle.error) && combinedSources.length === 0;
+
+      if (needsWikiFallback && !abortController.signal.aborted) {
+        const wiki = await searchWikipediaFallback(
+          queryCandidates,
+          tab,
+          blockedDomains,
+          abortController.signal,
+        );
+        if (wiki.sources.length > 0 || wiki.images.length > 0) {
+          combinedSources = mergeWithRRF([wiki.sources, localSources], rawQuery, {
+            maxPerDomain: 4,
+            maxResults: 10,
+          });
+          if (combinedImages.length === 0 && wiki.images.length > 0) {
+            combinedImages = wiki.images;
+          }
+          searchProvider = 'wikipedia-fallback';
+          fallbackReason = primaryBundle.error
+            ? `Limited results from Wikipedia because live web search is unavailable: ${primaryBundle.error}`
+            : 'Limited results from Wikipedia because live web search returned no matches for this query.';
+          effectiveSearchError = undefined;
+        } else if (wiki.error && !effectiveSearchError) {
+          effectiveSearchError = wiki.error;
+        }
+      }
+
+      const resultsLatencyMs = Date.now() - startTime;
       const totalResults =
         tab === 'images'
-          ? primaryBundle.images.length
+          ? combinedImages.length
           : tab === 'news'
             ? primaryBundle.news.length
-            : initialSources.length;
+            : combinedSources.length;
 
       const initialMeta: SearchMetaPayload = {
         query: rawQuery,
         tab,
-        rewrittenQueries: [rawQuery],
-        detectedStyle: 'same as user',
+        rewrittenQueries: rewriteResult.rewrittenQueries,
+        detectedStyle,
         totalResults,
         latencyMs: resultsLatencyMs,
         resultsLatencyMs,
@@ -480,10 +531,12 @@ async function createApp() {
         isPlaceQuery: Boolean(placeQuery),
         placeQuery: placeQuery || undefined,
         searchProvider,
-        searchError: primaryBundle.error,
+        fallbackReason,
+        searchError: effectiveSearchError,
+        aiFallbackNotice: rewriteResult.fallbackNotice,
         instantAnswer,
-        sources: initialSources,
-        images: primaryBundle.images,
+        sources: combinedSources,
+        images: combinedImages,
         videos: [],
         news: primaryBundle.news,
       };
@@ -499,10 +552,6 @@ async function createApp() {
         return;
       }
 
-      // Now await the parallel rewrite result (already running alongside Tavily!)
-      const rewriteResult = await rewritePromise;
-      const detectedStyle = rewriteResult.detectedStyle;
-
       // Stream AI Overview strictly on All tab
       let finalAnswer = '';
       let followUps: string[] = [];
@@ -510,13 +559,15 @@ async function createApp() {
       let knowledgePanel: KnowledgePanelData | null = null;
       let aiError: string | undefined;
       let aiLatencyMs = 0;
+      let aiModelUsed: string | undefined;
+      let aiFallbackNotice: string | undefined = rewriteResult.fallbackNotice;
 
       if (tab === 'all') {
         if (!isGeminiConfigured()) {
           aiError = 'AI Overview is unavailable because GEMINI_API_KEY is not configured on the server.';
           sseWrite(res, 'ai_error', { message: aiError });
-        } else if (initialSources.length === 0 && primaryBundle.error) {
-          aiError = 'AI Overview needs live web sources to stay grounded. Configure TAVILY_API_KEY on the server and retry.';
+        } else if (combinedSources.length === 0 && effectiveSearchError) {
+          aiError = 'AI Overview needs retrieved sources to stay grounded. Verify your search key on the Setup page and retry.';
           sseWrite(res, 'ai_error', { message: aiError });
         } else {
           const aiStart = Date.now();
@@ -524,7 +575,7 @@ async function createApp() {
             const result = await streamAiOverview({
               query: rawQuery,
               detectedStyle,
-              sources: initialSources,
+              sources: combinedSources,
               signal: abortController.signal,
               onDelta: (chunk) => {
                 if (!abortController.signal.aborted) {
@@ -533,10 +584,12 @@ async function createApp() {
               },
             });
             aiLatencyMs = Date.now() - aiStart;
-            finalAnswer = stripInvalidCitations(result.fullText, initialSources.length);
+            finalAnswer = stripInvalidCitations(result.fullText, combinedSources.length);
             followUps = result.followUps;
             relatedSearches = result.relatedSearches;
             knowledgePanel = result.knowledgePanel;
+            aiModelUsed = result.modelUsed;
+            if (result.fallbackNotice) aiFallbackNotice = result.fallbackNotice;
           } catch (err) {
             aiLatencyMs = Date.now() - aiStart;
             const msg = err instanceof Error ? err.message : 'AI Overview failed.';
@@ -548,19 +601,25 @@ async function createApp() {
         }
       }
 
-      const citationsValid = validateCitations(finalAnswer, initialSources);
+      const citationsValid = validateCitations(finalAnswer, combinedSources);
       const finalMeta: SearchMetaPayload = {
         ...initialMeta,
-        rewrittenQueries: rewriteResult.rewrittenQueries,
-        detectedStyle,
         aiLatencyMs,
+        aiModelUsed,
+        aiFallbackNotice,
         knowledgePanel,
         relatedSearches,
         peopleAlsoAsk: followUps,
       };
 
-      // Cache only non-live successful results
-      if (!isLiveQuery && !primaryBundle.error && !aiError && (tab !== 'all' || finalAnswer.length > 0)) {
+      // Cache only non-live Tavily-backed successful results (never lock fallback results in cache)
+      if (
+        !isLiveQuery &&
+        searchProvider === 'tavily' &&
+        !primaryBundle.error &&
+        !aiError &&
+        (tab !== 'all' || finalAnswer.length > 0)
+      ) {
         const record: CachedSearchRecord = {
           meta: finalMeta,
           answer: finalAnswer,
@@ -582,6 +641,8 @@ async function createApp() {
           citationsValid,
           cached: false,
           aiLatencyMs,
+          aiModelUsed,
+          aiFallbackNotice,
           answer: finalAnswer,
         });
       }
