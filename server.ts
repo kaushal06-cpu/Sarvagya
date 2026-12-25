@@ -1,561 +1,734 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { z } from 'zod';
+import { SarvagyaDB } from './server/db';
+import {
+  getGeminiModel,
+  isGeminiConfigured,
+  rewriteQueryWithGemini,
+  streamAiOverview,
+} from './server/gemini';
+import { isTavilyConfigured, searchTavilyMulti } from './server/tavily';
 import { computeInstantAnswer } from './src/lib/queryParser';
-import { evaluateQuerySet } from './src/lib/ranking';
-import type { DateFilter, FileType, LanguageCode, SearchResponse, SearchTab } from './src/lib/types';
+import {
+  deduplicateAndCapSources,
+  extractSignificantTerms,
+  isNonsenseQuery,
+  isResultRelevant,
+  stripInvalidCitations,
+  validateCitations,
+} from './src/lib/relevance';
 import { isSafeHttpUrl } from './src/lib/urlSafety';
-import { BENCHMARK_SUITE_50 } from './server/seedData';
-import { SarvagyaStore } from './server/store';
+import type { DateFilter, RankingConfig, SearchMetaPayload, SearchTab, SourceResult } from './src/lib/types';
 
 const PORT = Number(process.env.PORT || 3000);
-const IS_PROD = process.env.NODE_ENV === 'production';
+const isProduction = process.env.NODE_ENV === 'production';
+const ENABLE_LOCAL_INDEX = process.env.SARVAGYA_ENABLE_LOCAL_INDEX === 'true';
+const SESSION_COOKIE_NAME = 'sarvagya_session';
+const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
+const CACHE_TTL_MS = 10 * 60 * 1000;
 
-const store = new SarvagyaStore();
-const app = express();
-app.disable('x-powered-by');
-app.set('trust proxy', 1);
-app.use(express.json({ limit: '256kb' }));
+const db = new SarvagyaDB();
 
-// Minimal security headers (avoid X-Frame-Options to remain compatible with preview iframe)
-app.use((_req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  next();
-});
-
-function extractBearerToken(req: Request): string | undefined {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return undefined;
-  return header.slice(7).trim();
+interface CachedSearchRecord {
+  meta: SearchMetaPayload;
+  answer: string;
+  followUps: string[];
+  citationsValid: { validIndices: number[]; invalidIndices: number[]; citationCount: number };
+  aiError?: string;
 }
 
-function getClientIp(req: Request): string {
-  return (req.ip || req.socket.remoteAddress || 'local').toString();
+// --- Background crawler interval (optional extra source, runs only when admin starts it) ---
+let crawlerTimer: ReturnType<typeof setInterval> | null = null;
+function ensureCrawlerLoop(): void {
+  if (crawlerTimer) return;
+  crawlerTimer = setInterval(async () => {
+    if (!db.crawlerRunning) return;
+    try {
+      await db.processFrontierStep(1);
+    } catch (err) {
+      console.error('Crawler tick error:', err instanceof Error ? err.message : err);
+    }
+  }, 2500);
+}
+ensureCrawlerLoop();
+
+// --- Cookie helpers ---
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const map: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        map[key] = decodeURIComponent(val);
+      } catch {
+        map[key] = val;
+      }
+    }
+  }
+  return map;
 }
 
-function rateLimit(limit: number, windowMs: number) {
-  return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${req.path}:${getClientIp(req)}`;
-    if (!store.checkRateLimit(key, limit, windowMs)) {
-      res.status(429).json({ error: 'Rate limit exceeded. Please wait a moment and try again.' });
+function isHttpsRequest(req: Request): boolean {
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') return true;
+  return req.secure;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
+  if (isHttpsRequest(req)) {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=None; Partitioned`,
+    );
+  } else {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax`,
+    );
+  }
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  if (isHttpsRequest(req)) {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`,
+    );
+  } else {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`,
+    );
+  }
+}
+
+function getRequestSession(req: Request): { token: string; userId: string; role: 'user' | 'admin' } | null {
+  const cookies = parseCookies(req);
+  const token = cookies[SESSION_COOKIE_NAME];
+  if (!token) return null;
+  const session = db.getSession(token);
+  if (!session) return null;
+  return { token, ...session };
+}
+
+// --- CSRF protection for state-changing requests ---
+function verifyCsrf(req: Request, res: Response, next: NextFunction): void {
+  const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
+  if (safeMethods.has(req.method)) return next();
+
+  if (req.headers['x-requested-with'] === 'sarvagya') {
+    return next();
+  }
+
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === host.split(',')[0].trim()) {
+        return next();
+      }
+    } catch {
+      // fall through to reject
+    }
+  }
+
+  res.status(403).json({ error: 'Cross-site request blocked.' });
+}
+
+// --- Sliding-window rate limiter ---
+const rateBuckets = new Map<string, number[]>();
+function createRateLimiter(bucketName: string, maxHits: number, windowMs: number) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const ip =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0].trim()
+        : req.ip) || 'local';
+    const key = `${bucketName}:${ip}`;
+    const now = Date.now();
+    const hits = (rateBuckets.get(key) ?? []).filter((t) => now - t < windowMs);
+    if (hits.length >= maxHits) {
+      res.status(429).json({
+        error: 'Too many requests. Please pause briefly and try again.',
+      });
       return;
+    }
+    hits.push(now);
+    rateBuckets.set(key, hits);
+    // Occasional cleanup
+    if (rateBuckets.size > 2000) {
+      for (const [k, list] of rateBuckets.entries()) {
+        const fresh = list.filter((t) => now - t < windowMs);
+        if (fresh.length === 0) rateBuckets.delete(k);
+        else rateBuckets.set(k, fresh);
+      }
     }
     next();
   };
 }
 
-function requireAuth(req: Request, res: Response, next: NextFunction) {
-  const session = store.getSession(extractBearerToken(req));
-  if (!session) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
-  }
-  res.locals.session = session;
-  next();
-}
-
-function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  const session = store.getSession(extractBearerToken(req));
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const session = getRequestSession(req);
   if (!session || session.role !== 'admin') {
-    res.status(403).json({ error: 'Admin access required' });
+    res.status(401).json({ error: 'Administrator authentication required.' });
     return;
   }
-  res.locals.session = session;
   next();
 }
 
-// Background crawl loop (only executes when operator explicitly starts crawling)
-const crawlTimer = setInterval(() => {
-  if (!store.state.crawlerRunning) return;
-  store.processFrontierStep(1).catch((err) => {
-    console.error('Background crawl tick error:', err);
+function normalizeTab(raw: unknown): SearchTab {
+  if (raw === 'images' || raw === 'videos' || raw === 'news') return raw;
+  return 'all';
+}
+
+function normalizeDateFilter(raw: unknown): DateFilter {
+  if (raw === 'day' || raw === 'week' || raw === 'month' || raw === 'year') return raw;
+  return 'any';
+}
+
+function sseWrite(res: Response, event: string, data: unknown): void {
+  res.write(`event: ${event}\n`);
+  res.write(`data: ${JSON.stringify(data)}\n\n`);
+}
+
+function buildCacheKey(query: string, tab: SearchTab, dateFilter: DateFilter): string {
+  return `v2|${tab}|${dateFilter}|${ENABLE_LOCAL_INDEX ? 'local' : 'web'}|${query.trim().toLowerCase()}`;
+}
+
+async function createApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '256kb' }));
+
+  // Baseline security headers (avoid X-Frame-Options so AI Studio preview iframe works)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self)');
+    next();
   });
-}, 4000);
-crawlTimer.unref();
 
-// --- Public Health & Metrics ---
-app.get('/api/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'sarvagya-search-api',
-    activeAlias: store.activeAlias,
-    activeIndex: store.liveIndex.indexName,
-    indexedDocuments: store.liveIndex.docs.length,
-    uptimeSeconds: Math.round(process.uptime()),
+  // Apply CSRF check to state-changing /api routes
+  app.use('/api', verifyCsrf);
+
+  const searchLimiter = createRateLimiter('search', 30, 60_000);
+  const authLimiter = createRateLimiter('auth', 15, 60_000);
+  const writeLimiter = createRateLimiter('write', 20, 60_000);
+  const adminLimiter = createRateLimiter('admin', 40, 60_000);
+
+  // --- Health ---
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      tavilyConfigured: isTavilyConfigured(),
+      geminiConfigured: isGeminiConfigured(),
+      geminiModel: getGeminiModel(),
+      localIndexEnabled: ENABLE_LOCAL_INDEX,
+      adminEnvConfigured: db.isAdminEnvConfigured(),
+      database: 'sqlite',
+      timestamp: new Date().toISOString(),
+    });
   });
-});
 
-app.get('/api/metrics', (_req, res) => {
-  const overview = store.getOverview();
-  res.json(overview);
-});
+  // Never expose other users' query logs as suggestions
+  app.get('/api/suggest', (_req, res) => {
+    res.json({ suggestions: [] });
+  });
 
-// --- Search & Autocomplete ---
-app.get('/api/search', rateLimit(120, 60000), (req, res) => {
-  const start = performance.now();
-  const q = String(req.query.q ?? '').trim().slice(0, 200);
-  const rawTab = String(req.query.tab ?? 'all');
-  const tab: SearchTab = ['all', 'images', 'videos', 'news'].includes(rawTab)
-    ? (rawTab as SearchTab)
-    : 'all';
-  const rawLang = String(req.query.lang ?? 'all');
-  const lang: LanguageCode | 'all' = ['all', 'en', 'hi', 'gu'].includes(rawLang)
-    ? (rawLang as LanguageCode | 'all')
-    : 'all';
-  const rawDate = String(req.query.date ?? 'any');
-  const date: DateFilter = ['any', 'day', 'week', 'month', 'year'].includes(rawDate)
-    ? (rawDate as DateFilter)
-    : 'any';
-  const rawFt = String(req.query.filetype ?? 'all');
-  const filetype: FileType | 'all' = ['all', 'html', 'pdf'].includes(rawFt)
-    ? (rawFt as FileType | 'all')
-    : 'all';
-  const safe = req.query.safe !== '0' && req.query.safe !== 'false';
-  const page = Math.max(1, Math.min(50, Number(req.query.page ?? 1) || 1));
-  const pageSize = 8;
-  const explain = req.query.explain === '1' || req.query.explain === 'true';
+  // --- Streaming Live Search + AI Overview (SSE) ---
+  app.get('/api/search/stream', searchLimiter, async (req, res) => {
+    const startTime = Date.now();
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 300) : '';
+    const tab = normalizeTab(req.query.tab);
+    const dateFilter = normalizeDateFilter(req.query.date);
+    const retry = req.query.retry === '1';
 
-  const cacheKey = JSON.stringify({ q, tab, lang, date, filetype, safe, page, explain, gen: store.state.indexGeneration });
-  const instantAnswer = tab === 'all' ? computeInstantAnswer(q) : null;
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
 
-  const session = store.getSession(extractBearerToken(req));
-  if (session && session.userId !== 'admin-operator' && q) {
-    store.recordUserHistory(session.userId, q, tab);
-  }
+    const abortController = new AbortController();
+    req.on('close', () => {
+      abortController.abort();
+    });
 
-  // Only bypass cache for dynamic "time in ..." answers
-  if (instantAnswer?.type !== 'time') {
-    const cached = store.getCachedSearch(cacheKey);
-    if (cached) {
-      res.json(cached);
+    if (!rawQuery) {
+      sseWrite(res, 'error', { message: 'Enter a search query to begin.' });
+      res.end();
       return;
     }
-  }
 
-  const blocked = store.getBlockedDomainSet();
-  const textSearch = store.liveIndex.search(q, store.state.rankingConfig, {
-    lang,
-    date,
-    filetype,
-    safe,
-    blockedDomains: blocked,
-    page,
-    pageSize,
-    includeExplain: explain,
+    // Nonsense / keyboard-mash guard: skip upstream API calls and answer plainly
+    if (isNonsenseQuery(rawQuery)) {
+      const meta: SearchMetaPayload = {
+        query: rawQuery,
+        tab,
+        rewrittenQueries: [rawQuery],
+        detectedStyle: 'unrecognized',
+        totalResults: 0,
+        latencyMs: Date.now() - startTime,
+        cached: false,
+        searchProvider: 'none',
+        instantAnswer: null,
+        sources: [],
+        images: [],
+        videos: [],
+        news: [],
+      };
+      sseWrite(res, 'meta', meta);
+      sseWrite(
+        res,
+        'delta',
+        'That query does not look like recognizable text or a specific topic. Try rephrasing with a question, name, or phrase in any language.',
+      );
+      sseWrite(res, 'done', {
+        followUps: [],
+        citationsValid: { validIndices: [], invalidIndices: [], citationCount: 0 },
+        cached: false,
+        answer:
+          'That query does not look like recognizable text or a specific topic. Try rephrasing with a question, name, or phrase in any language.',
+      });
+      res.end();
+      return;
+    }
+
+    const cacheKey = buildCacheKey(rawQuery, tab, dateFilter);
+    if (!retry) {
+      const cachedRaw = db.getCached(cacheKey);
+      if (cachedRaw) {
+        try {
+          const cached = JSON.parse(cachedRaw) as CachedSearchRecord;
+          const cachedMeta: SearchMetaPayload = {
+            ...cached.meta,
+            cached: true,
+            latencyMs: Date.now() - startTime,
+          };
+          sseWrite(res, 'meta', cachedMeta);
+          if (cached.answer) {
+            sseWrite(res, 'delta', cached.answer);
+          }
+          if (cached.aiError) {
+            sseWrite(res, 'ai_error', { message: cached.aiError });
+          }
+          sseWrite(res, 'done', {
+            followUps: cached.followUps,
+            citationsValid: cached.citationsValid,
+            cached: true,
+            answer: cached.answer,
+          });
+          db.logSearchMetric(cachedMeta.totalResults, cachedMeta.latencyMs);
+          res.end();
+          return;
+        } catch {
+          // ignore malformed cache entry
+        }
+      }
+    }
+
+    try {
+      const instantAnswer = tab === 'all' ? computeInstantAnswer(rawQuery) : null;
+
+      // 1. Understand ANY language / Hinglish / typos with Gemini while keeping original query
+      const rewriteResult = await rewriteQueryWithGemini(rawQuery);
+      const rewrittenQueries = rewriteResult.rewrittenQueries;
+      const detectedStyle = rewriteResult.detectedStyle;
+
+      if (abortController.signal.aborted) {
+        res.end();
+        return;
+      }
+
+      // 2. Fetch live web results from Tavily (for web, images, videos, news)
+      const blockedDomains = db.getBlockedDomainSet();
+      const tavilyBundle = await searchTavilyMulti(rewrittenQueries, tab, dateFilter, blockedDomains);
+
+      // 3. Optionally blend local crawler index (strictly opt-in via SARVAGYA_ENABLE_LOCAL_INDEX="true")
+      const localSources: SourceResult[] =
+        ENABLE_LOCAL_INDEX && tab === 'all' ? db.searchLocalIndex(rawQuery, 4) : [];
+
+      // 4. Relevance filtering (rejects single common-word matches on multi-word queries)
+      const significanceTerms = extractSignificantTerms(rewrittenQueries.join(' '));
+      const relevantWeb = tavilyBundle.sources.filter((s) =>
+        isResultRelevant(significanceTerms, s.title, s.snippet, s.url, s.score),
+      );
+      const mergedSources = deduplicateAndCapSources([...relevantWeb, ...localSources], 3);
+
+      const relevantNews = tavilyBundle.news.filter((n) =>
+        isResultRelevant(significanceTerms, n.title, n.snippet, n.url),
+      );
+      const relevantVideos = tavilyBundle.videos.filter((v) =>
+        isResultRelevant(significanceTerms, v.title, v.snippet, v.url),
+      );
+
+      let searchProvider: SearchMetaPayload['searchProvider'] = 'none';
+      if (tavilyBundle.sources.length > 0 || tavilyBundle.images.length > 0 || !tavilyBundle.error) {
+        searchProvider = 'tavily';
+      } else if (localSources.length > 0) {
+        searchProvider = 'local-only';
+      }
+
+      const totalResults =
+        tab === 'images'
+          ? tavilyBundle.images.length
+          : tab === 'videos'
+            ? relevantVideos.length
+            : tab === 'news'
+              ? relevantNews.length
+              : mergedSources.length;
+
+      const meta: SearchMetaPayload = {
+        query: rawQuery,
+        tab,
+        rewrittenQueries,
+        detectedStyle,
+        totalResults,
+        latencyMs: Date.now() - startTime,
+        cached: false,
+        searchProvider,
+        searchError: tavilyBundle.error,
+        instantAnswer,
+        sources: mergedSources,
+        images: tavilyBundle.images,
+        videos: relevantVideos,
+        news: relevantNews,
+      };
+
+      sseWrite(res, 'meta', meta);
+      db.logSearchMetric(totalResults, meta.latencyMs);
+
+      if (abortController.signal.aborted) {
+        res.end();
+        return;
+      }
+
+      // 5. Stream AI Overview on All tab (and whenever live sources exist)
+      const shouldSynthesize = tab === 'all';
+      let finalAnswer = '';
+      let followUps: string[] = [];
+      let aiError: string | undefined;
+
+      if (shouldSynthesize) {
+        if (!isGeminiConfigured()) {
+          aiError =
+            'AI Overview is unavailable because GEMINI_API_KEY is not configured on the server.';
+          sseWrite(res, 'ai_error', { message: aiError });
+        } else if (mergedSources.length === 0 && tavilyBundle.error) {
+          // Do not synthesize facts from zero web sources when live search isn't configured
+          aiError =
+            'AI Overview needs live web sources to stay grounded. Configure TAVILY_API_KEY on the server and retry.';
+          sseWrite(res, 'ai_error', { message: aiError });
+        } else {
+          try {
+            const result = await streamAiOverview({
+              query: rawQuery,
+              detectedStyle,
+              sources: mergedSources,
+              signal: abortController.signal,
+              onDelta: (chunk) => {
+                if (!abortController.signal.aborted) {
+                  const safeChunk = chunk;
+                  sseWrite(res, 'delta', safeChunk);
+                }
+              },
+            });
+            finalAnswer = stripInvalidCitations(result.fullText, mergedSources.length);
+            followUps = result.followUps;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'AI Overview failed.';
+            aiError = /429|quota|rate/i.test(msg)
+              ? 'AI Overview hit a rate limit. Your retrieved results are shown below — try again shortly.'
+              : `AI Overview could not complete: ${msg}`;
+            sseWrite(res, 'ai_error', { message: aiError });
+          }
+        }
+      }
+
+      const citationsValid = validateCitations(finalAnswer, mergedSources);
+
+      // Cache successful complete responses (skip caching transient errors or unconfigured states)
+      if (!tavilyBundle.error && !aiError && (tab !== 'all' || finalAnswer.length > 0)) {
+        const record: CachedSearchRecord = {
+          meta,
+          answer: finalAnswer,
+          followUps,
+          citationsValid,
+        };
+        db.setCached(cacheKey, JSON.stringify(record), CACHE_TTL_MS);
+      }
+
+      if (!abortController.signal.aborted) {
+        sseWrite(res, 'done', {
+          followUps,
+          citationsValid,
+          cached: false,
+          answer: finalAnswer,
+        });
+      }
+      res.end();
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        sseWrite(res, 'error', {
+          message: err instanceof Error ? err.message : 'Unexpected search error.',
+        });
+      }
+      res.end();
+    }
   });
 
-  // Vertical media search for Images, Videos, and News tabs
-  let mediaResults = [] as SearchResponse['mediaResults'];
-  if (tab !== 'all') {
-    const kind = tab === 'images' ? 'image' : tab === 'videos' ? 'video' : 'news';
-    const qLower = q.toLowerCase();
-    const qWords = qLower.split(/\s+/).filter((w) => w.length >= 2);
-    const cutoff =
-      date === 'any'
-        ? 0
-        : Date.now() -
-          (date === 'day' ? 1 : date === 'week' ? 7 : date === 'month' ? 30 : 365) * 86400000;
+  // --- AI Overview Feedback ---
+  app.post('/api/feedback', writeLimiter, (req, res) => {
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 300) : '';
+    const vote = req.body?.vote;
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : '';
 
-    mediaResults = store.state.mediaItems.filter((item) => {
-      if (item.kind !== kind) return false;
-      if (blocked.has(item.domain)) return false;
-      if (safe && !item.safeFlag) return false;
-      if (lang !== 'all' && item.language !== lang) return false;
-      if (cutoff && Date.parse(item.publishedAt) < cutoff) return false;
-      if (!qLower) return true;
-      const hay = `${item.title} ${item.description} ${item.altText} ${item.domain}`.toLowerCase();
-      return qWords.length === 0 || qWords.some((w) => hay.includes(w));
+    if (!query || (vote !== 'up' && vote !== 'down')) {
+      res.status(400).json({ error: 'Invalid feedback payload.' });
+      return;
+    }
+    db.recordFeedback(query, vote, note);
+    res.json({ ok: true });
+  });
+
+  // --- Takedown Request ---
+  app.post('/api/takedown', writeLimiter, (req, res) => {
+    const targetUrl = typeof req.body?.targetUrl === 'string' ? req.body.targetUrl.trim() : '';
+    const requesterEmail =
+      typeof req.body?.requesterEmail === 'string' ? req.body.requesterEmail.trim() : '';
+    const reason = req.body?.reason;
+    const details = typeof req.body?.details === 'string' ? req.body.details.trim() : '';
+
+    const validReasons = new Set(['copyright', 'privacy', 'malware', 'defamation', 'other']);
+    if (!isSafeHttpUrl(targetUrl)) {
+      res.status(400).json({ error: 'Please provide a valid http or https URL.' });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requesterEmail)) {
+      res.status(400).json({ error: 'Please provide a valid contact email.' });
+      return;
+    }
+    if (!validReasons.has(reason)) {
+      res.status(400).json({ error: 'Invalid takedown reason.' });
+      return;
+    }
+    if (details.length < 10 || details.length > 2000) {
+      res.status(400).json({ error: 'Please provide between 10 and 2000 characters of detail.' });
+      return;
+    }
+
+    const created = db.createTakedown({
+      targetUrl,
+      requesterEmail,
+      reason,
+      details,
     });
-    mediaResults.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
-  }
-
-  const totalResults = tab === 'all' ? textSearch.total : mediaResults.length;
-  const totalPages = Math.max(1, Math.ceil(totalResults / pageSize));
-  const latencyMs = Math.max(1, Math.round((performance.now() - start) * 10) / 10);
-
-  if (q && page === 1) {
-    store.logQuery(q, lang, totalResults, latencyMs);
-  }
-
-  const payload: SearchResponse = {
-    query: q,
-    tab,
-    totalResults,
-    page,
-    pageSize,
-    totalPages,
-    latencyMs,
-    cached: false,
-    didYouMean: textSearch.didYouMean,
-    activeAlias: store.activeAlias,
-    activeIndex: store.liveIndex.indexName,
-    appliedOperators: textSearch.appliedOperators,
-    instantAnswer,
-    relatedSearches: textSearch.relatedSearches,
-    results: tab === 'all' ? textSearch.results : [],
-    mediaResults: tab === 'all' ? [] : mediaResults.slice((page - 1) * pageSize, page * pageSize),
-  };
-
-  if (instantAnswer?.type !== 'time') {
-    store.setCachedSearch(cacheKey, payload);
-  }
-  res.json(payload);
-});
-
-app.get('/api/suggest', rateLimit(180, 60000), (req, res) => {
-  const q = String(req.query.q ?? '').trim().toLowerCase().slice(0, 80);
-  const pool = new Set<string>([
-    'opensearch index alias',
-    'bm25 pagerank ranking',
-    'rani ki vav gujarat',
-    'hanle observatory astronomy',
-    'gujarat solar park news',
-    'python fastapi search api',
-    'docker compose setup',
-    'ssrf protection crawler',
-    'simhash near duplicate',
-    'सौर ऊर्जा भारत',
-    'खोज इंजन क्रॉलर',
-    'रानी की वाव पाटण',
-    'રાણીની વાવ પાટણ',
-    'શોધ એન્જિન ગુજરાતી',
-    'સૌર ઊર્જા ગુજરાત',
-    ...store.state.queryLogs.filter((l) => l.resultCount > 0).map((l) => l.query),
-    ...store.liveIndex.docs.map((d) => d.title.split('—')[0].trim().slice(0, 48)),
-  ]);
-
-  const suggestions = Array.from(pool)
-    .filter((entry) => !q || entry.toLowerCase().includes(q))
-    .slice(0, 7);
-
-  res.json({ query: q, suggestions });
-});
-
-// --- Public Takedown / Removal Request ---
-const takedownSchema = z.object({
-  targetUrl: z.string().trim().min(5).max(300).refine(isSafeHttpUrl, 'Must be a valid http/https URL'),
-  requesterEmail: z.string().trim().email().max(120),
-  reason: z.enum(['copyright', 'privacy', 'malware', 'defamation', 'other']),
-  details: z.string().trim().min(10).max(1500),
-});
-
-app.post('/api/takedown', rateLimit(10, 60000), (req, res) => {
-  const parsed = takedownSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid takedown request' });
-    return;
-  }
-
-  const record = {
-    id: `td-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    ...parsed.data,
-    status: 'pending' as const,
-    createdAt: new Date().toISOString(),
-  };
-  store.state.takedownRequests.unshift(record);
-  store.save();
-  res.status(201).json({ request: record });
-});
-
-// --- Optional User Accounts & Privacy History ---
-const registerSchema = z.object({
-  email: z.string().trim().email().max(120),
-  name: z.string().trim().min(2).max(60),
-  password: z.string().min(8).max(100),
-});
-
-app.post('/api/auth/register', rateLimit(15, 60000), (req, res) => {
-  const parsed = registerSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration details' });
-    return;
-  }
-  const result = store.registerUser(parsed.data.email, parsed.data.name, parsed.data.password);
-  if ('error' in result) {
-    res.status(409).json(result);
-    return;
-  }
-  const token = store.createSession(result.id, result.role);
-  res.status(201).json({ token, user: result });
-});
-
-const loginSchema = z.object({
-  email: z.string().trim().email().max(120),
-  password: z.string().min(1).max(100),
-});
-
-app.post('/api/auth/login', rateLimit(20, 60000), (req, res) => {
-  const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Please enter a valid email and password.' });
-    return;
-  }
-  const user = store.authenticateUser(parsed.data.email, parsed.data.password);
-  if (!user) {
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
-  }
-  const token = store.createSession(user.id, user.role);
-  res.json({ token, user });
-});
-
-app.post('/api/auth/logout', (req, res) => {
-  store.revokeSession(extractBearerToken(req));
-  res.json({ ok: true });
-});
-
-app.get('/api/auth/me', (req, res) => {
-  const session = store.getSession(extractBearerToken(req));
-  if (!session) {
-    res.json({ user: null, adminConfigured: store.isAdminConfigured() });
-    return;
-  }
-  res.json({
-    user: store.getUserById(session.userId),
-    adminConfigured: store.isAdminConfigured(),
+    res.status(201).json({ request: created });
   });
-});
 
-app.get('/api/history', requireAuth, (_req, res) => {
-  const session = res.locals.session as { userId: string };
-  const user = store.getUserById(session.userId);
-  res.json({
-    historyEnabled: user?.historyEnabled ?? false,
-    entries: store.state.historyByUser[session.userId] ?? [],
-  });
-});
+  // --- Optional User Accounts (persistent SQLite sessions + httpOnly cookie) ---
+  app.post('/api/auth/register', authLimiter, (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-app.patch('/api/history/settings', requireAuth, (req, res) => {
-  const schema = z.object({ historyEnabled: z.boolean() });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid history setting' });
-    return;
-  }
-  const session = res.locals.session as { userId: string };
-  store.setHistoryEnabled(session.userId, parsed.data.historyEnabled);
-  res.json({ historyEnabled: parsed.data.historyEnabled });
-});
-
-app.delete('/api/history', requireAuth, (_req, res) => {
-  const session = res.locals.session as { userId: string };
-  store.clearUserHistory(session.userId);
-  res.json({ ok: true });
-});
-
-// --- Admin Authentication (supports env passcode OR one-time first-run claim bootstrap) ---
-app.get('/api/admin/status', (_req, res) => {
-  res.json({
-    adminConfigured: store.isAdminConfigured(),
-    usingEnvPasscode: Boolean(process.env.SARVAGYA_ADMIN_PASSCODE?.trim()),
-  });
-});
-
-const adminPassSchema = z.object({
-  passcode: z.string().min(8, 'Passcode must be at least 8 characters').max(128),
-});
-
-app.post('/api/admin/claim', rateLimit(10, 60000), (req, res) => {
-  const parsed = adminPassSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid passcode' });
-    return;
-  }
-  if (!store.claimFirstRunAdminPasscode(parsed.data.passcode)) {
-    res.status(409).json({ error: 'Admin passcode is already configured.' });
-    return;
-  }
-  const token = store.createSession('admin-operator', 'admin');
-  res.status(201).json({ token, user: store.getUserById('admin-operator') });
-});
-
-app.post('/api/admin/login', rateLimit(15, 60000), (req, res) => {
-  const passcode = String(req.body?.passcode ?? '');
-  if (!passcode || !store.verifyAdminPasscode(passcode)) {
-    res.status(401).json({ error: 'Invalid admin passcode.' });
-    return;
-  }
-  const token = store.createSession('admin-operator', 'admin');
-  res.json({ token, user: store.getUserById('admin-operator') });
-});
-
-// --- Protected Admin Console APIs ---
-app.get('/api/admin/overview', requireAdmin, (_req, res) => {
-  const popularMap = new Map<string, { query: string; count: number; avgLatency: number }>();
-  const zeroMap = new Map<string, number>();
-
-  for (const log of store.state.queryLogs) {
-    const key = log.query.toLowerCase();
-    if (log.resultCount === 0) {
-      zeroMap.set(key, (zeroMap.get(key) ?? 0) + 1);
-    } else {
-      const prev = popularMap.get(key) ?? { query: log.query, count: 0, avgLatency: 0 };
-      prev.avgLatency = (prev.avgLatency * prev.count + log.latencyMs) / (prev.count + 1);
-      prev.count += 1;
-      popularMap.set(key, prev);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
     }
-  }
+    if (name.length < 2 || name.length > 60) {
+      res.status(400).json({ error: 'Name must be between 2 and 60 characters.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      return;
+    }
 
-  res.json({
-    overview: store.getOverview(),
-    rankingConfig: store.state.rankingConfig,
-    domains: store.state.domains,
-    frontier: store.state.frontier.slice(0, 40),
-    crawlErrors: store.state.crawlErrors.slice(0, 40),
-    takedowns: store.state.takedownRequests.slice(0, 40),
-    popularQueries: Array.from(popularMap.values())
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 12)
-      .map((p) => ({ ...p, avgLatency: Math.round(p.avgLatency * 10) / 10 })),
-    zeroResultQueries: Array.from(zeroMap.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 12)
-      .map(([query, count]) => ({ query, count })),
+    const outcome = db.registerUser(email, name, password);
+    if ('error' in outcome) {
+      res.status(409).json({ error: outcome.error });
+      return;
+    }
+
+    const token = db.createSession(outcome.id, outcome.role, SESSION_TTL_MS);
+    setSessionCookie(req, res, token);
+    res.status(201).json({ user: outcome });
   });
-});
 
-app.post('/api/admin/crawl/start', requireAdmin, async (_req, res) => {
-  store.state.crawlerRunning = true;
-  store.save();
-  const step = await store.processFrontierStep(1);
-  res.json({ crawlerRunning: true, step, overview: store.getOverview() });
-});
+  app.post('/api/auth/login', authLimiter, (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+    const user = db.authenticateUser(email, password);
+    if (!user) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    const token = db.createSession(user.id, user.role, SESSION_TTL_MS);
+    setSessionCookie(req, res, token);
+    res.json({ user });
+  });
 
-app.post('/api/admin/crawl/pause', requireAdmin, (_req, res) => {
-  store.state.crawlerRunning = false;
-  store.save();
-  res.json({ crawlerRunning: false, overview: store.getOverview() });
-});
+  app.post('/api/auth/logout', (req, res) => {
+    const cookies = parseCookies(req);
+    db.deleteSession(cookies[SESSION_COOKIE_NAME]);
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
 
-app.post('/api/admin/crawl/step', requireAdmin, async (_req, res) => {
-  const step = await store.processFrontierStep(2);
-  res.json({ step, overview: store.getOverview(), frontier: store.state.frontier.slice(0, 40) });
-});
+  app.get('/api/auth/me', (req, res) => {
+    const session = getRequestSession(req);
+    if (!session) {
+      res.json({ user: null });
+      return;
+    }
+    const user = db.getUserById(session.userId);
+    res.json({ user });
+  });
 
-const submitUrlSchema = z.object({
-  url: z.string().trim().min(8).max(300).refine(isSafeHttpUrl, 'Only http/https URLs are allowed'),
-  priority: z.number().int().min(1).max(100).optional(),
-});
+  // --- Admin Auth (ENV passcode ONLY; NO first-visitor claim route) ---
+  app.get('/api/admin/status', (_req, res) => {
+    res.json({ envConfigured: db.isAdminEnvConfigured() });
+  });
 
-app.post('/api/admin/urls', requireAdmin, (req, res) => {
-  const parsed = submitUrlSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid URL' });
-    return;
-  }
-  const result = store.enqueueUrl(parsed.data.url, parsed.data.priority ?? 90, 0);
-  if ('error' in result) {
-    res.status(400).json(result);
-    return;
-  }
-  res.status(201).json({ item: result });
-});
+  app.post('/api/admin/login', authLimiter, (req, res) => {
+    if (!db.isAdminEnvConfigured()) {
+      res.status(503).json({
+        error:
+          'Admin access is disabled until SARVAGYA_ADMIN_PASSCODE is set in your server environment (.env).',
+      });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!db.verifyAdminPasscode(passcode)) {
+      res.status(401).json({ error: 'Invalid administrator passcode.' });
+      return;
+    }
+    const token = db.createSession('admin-operator', 'admin', 12 * 3600 * 1000);
+    setSessionCookie(req, res, token);
+    res.json({ ok: true });
+  });
 
-const blockDomainSchema = z.object({
-  domain: z.string().trim().min(3).max(120),
-  blocked: z.boolean(),
-  reason: z.string().trim().max(200).optional(),
-});
+  app.post('/api/admin/logout', (req, res) => {
+    const cookies = parseCookies(req);
+    db.deleteSession(cookies[SESSION_COOKIE_NAME]);
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
 
-app.post('/api/admin/domains/block', requireAdmin, (req, res) => {
-  const parsed = blockDomainSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid domain rule' });
-    return;
-  }
-  const domain = parsed.data.domain.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
-  let rule = store.state.domains.find((d) => d.domain === domain);
-  if (!rule) {
-    rule = {
-      domain,
-      blocked: parsed.data.blocked,
-      reason: parsed.data.reason || (parsed.data.blocked ? 'Blocked by admin' : ''),
-      crawlDelayMs: 1200,
-      robotsTxt: '',
-      robotsFetchedAt: '',
-      pageCount: 0,
-      lastCrawledAt: null,
+  // --- Protected Admin Endpoints ---
+  app.get('/api/admin/overview', adminLimiter, requireAdmin, (_req, res) => {
+    res.json({
+      overview: db.getOverview({
+        localIndexEnabled: ENABLE_LOCAL_INDEX,
+        tavilyConfigured: isTavilyConfigured(),
+        geminiConfigured: isGeminiConfigured(),
+        geminiModel: getGeminiModel(),
+      }),
+      domains: db.getDomains(),
+      frontier: db.getFrontier(40),
+      crawlErrors: db.getCrawlErrors(40),
+      takedowns: db.getTakedowns(50),
+      rankingConfig: db.getRankingConfig(),
+    });
+  });
+
+  app.post('/api/admin/cache/clear', adminLimiter, requireAdmin, (_req, res) => {
+    db.clearCache();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/crawl/start', adminLimiter, requireAdmin, (_req, res) => {
+    db.crawlerRunning = true;
+    res.json({ running: true });
+  });
+
+  app.post('/api/admin/crawl/pause', adminLimiter, requireAdmin, (_req, res) => {
+    db.crawlerRunning = false;
+    res.json({ running: false });
+  });
+
+  app.post('/api/admin/crawl/step', adminLimiter, requireAdmin, async (_req, res) => {
+    const result = await db.processFrontierStep(2);
+    res.json(result);
+  });
+
+  app.post('/api/admin/urls', adminLimiter, requireAdmin, (req, res) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const priority = Math.min(100, Math.max(1, Number(req.body?.priority) || 85));
+    const result = db.enqueueUrl(url, priority, 0);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ item: result });
+  });
+
+  app.post('/api/admin/domains/block', adminLimiter, requireAdmin, (req, res) => {
+    const domain = typeof req.body?.domain === 'string' ? req.body.domain.trim() : '';
+    const blocked = Boolean(req.body?.blocked);
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : '';
+    if (!domain) {
+      res.status(400).json({ error: 'Domain is required.' });
+      return;
+    }
+    const rule = db.setDomainBlock(domain, blocked, reason);
+    res.json({ rule });
+  });
+
+  app.put('/api/admin/ranking', adminLimiter, requireAdmin, (req, res) => {
+    const input = req.body as Partial<RankingConfig>;
+    const current = db.getRankingConfig();
+    const clamp = (v: unknown, min: number, max: number, fallback: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+
+    const updated: RankingConfig = {
+      titleBoost: clamp(input.titleBoost, 0, 10, current.titleBoost),
+      headingsBoost: clamp(input.headingsBoost, 0, 10, current.headingsBoost),
+      urlBoost: clamp(input.urlBoost, 0, 10, current.urlBoost),
+      anchorBoost: clamp(input.anchorBoost, 0, 10, current.anchorBoost),
+      bodyBoost: clamp(input.bodyBoost, 0, 10, current.bodyBoost),
+      pagerankWeight: clamp(input.pagerankWeight, 0, 10, current.pagerankWeight),
+      freshnessWeight: clamp(input.freshnessWeight, 0, 10, current.freshnessWeight),
+      freshnessHalfLifeDays: clamp(input.freshnessHalfLifeDays, 7, 1000, current.freshnessHalfLifeDays),
+      spamPenaltyWeight: clamp(input.spamPenaltyWeight, 0, 10, current.spamPenaltyWeight),
+      maxPerDomain: Math.round(clamp(input.maxPerDomain, 1, 10, current.maxPerDomain)),
+      bm25K1: clamp(input.bm25K1, 0.2, 3, current.bm25K1),
+      bm25B: clamp(input.bm25B, 0, 1, current.bm25B),
     };
-    store.state.domains.unshift(rule);
-  } else {
-    rule.blocked = parsed.data.blocked;
-    rule.reason = parsed.data.reason ?? rule.reason;
-  }
-  store.clearCache();
-  store.save();
-  res.json({ rule });
-});
-
-const rankingSchema = z.object({
-  titleBoost: z.number().min(0).max(10),
-  headingsBoost: z.number().min(0).max(10),
-  urlBoost: z.number().min(0).max(10),
-  anchorBoost: z.number().min(0).max(10),
-  bodyBoost: z.number().min(0).max(10),
-  pagerankWeight: z.number().min(0).max(10),
-  freshnessWeight: z.number().min(0).max(10),
-  freshnessHalfLifeDays: z.number().min(7).max(1800),
-  spamPenaltyWeight: z.number().min(0).max(10),
-  maxPerDomain: z.number().int().min(1).max(10),
-  bm25K1: z.number().min(0.2).max(3.0),
-  bm25B: z.number().min(0).max(1.0),
-});
-
-app.put('/api/admin/ranking', requireAdmin, (req, res) => {
-  const parsed = rankingSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid ranking weights' });
-    return;
-  }
-  store.state.rankingConfig = parsed.data;
-  store.clearCache();
-  store.save();
-  res.json({ rankingConfig: store.state.rankingConfig });
-});
-
-app.post('/api/admin/reindex', requireAdmin, (_req, res) => {
-  const report = store.zeroDowntimeReindex();
-  res.json({ alias: store.activeAlias, ...report });
-});
-
-app.get('/api/admin/ndcg', requireAdmin, (_req, res) => {
-  const evaluation = evaluateQuerySet(store.liveIndex, store.state.rankingConfig, BENCHMARK_SUITE_50);
-  res.json({
-    queryCount: BENCHMARK_SUITE_50.length,
-    ...evaluation,
+    res.json({ rankingConfig: db.setRankingConfig(updated) });
   });
-});
 
-app.patch('/api/admin/takedowns/:id', requireAdmin, (req, res) => {
-  const schema = z.object({ status: z.enum(['approved', 'rejected', 'pending']) });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid status' });
-    return;
-  }
-  const td = store.state.takedownRequests.find((r) => r.id === req.params.id);
-  if (!td) {
-    res.status(404).json({ error: 'Takedown request not found' });
-    return;
-  }
-  td.status = parsed.data.status;
-  if (parsed.data.status === 'approved') {
-    const matchedDoc = store.state.documents.find((d) => d.url === td.targetUrl || td.targetUrl.startsWith(d.url));
-    if (matchedDoc) {
-      matchedDoc.dead = true;
-      store.zeroDowntimeReindex();
+  app.patch('/api/admin/takedowns/:id', adminLimiter, requireAdmin, (req, res) => {
+    const status = req.body?.status;
+    if (status !== 'pending' && status !== 'approved' && status !== 'rejected') {
+      res.status(400).json({ error: 'Invalid status.' });
+      return;
     }
-  }
-  store.save();
-  res.json({ request: td });
-});
+    const updated = db.updateTakedownStatus(req.params.id, status);
+    if (!updated) {
+      res.status(404).json({ error: 'Takedown request not found.' });
+      return;
+    }
+    res.json({ request: updated });
+  });
 
-// Mount Vite middleware in dev, serve built assets in production
-async function start() {
-  if (!IS_PROD) {
+  // --- Static assets / Vite dev middleware ---
+  if (!isProduction) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -564,21 +737,22 @@ async function start() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.use((req, res) => {
-      if (req.path.startsWith('/api/')) {
-        res.status(404).json({ error: 'API route not found' });
-        return;
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(503).send('Build output not found. Run npm run build.');
       }
-      res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Sarvagya running on http://localhost:${PORT} (alias=${store.activeAlias} -> ${store.liveIndex.indexName}, docs=${store.liveIndex.docs.length})`);
+    console.log(`Sarvagya server listening on http://localhost:${PORT}`);
   });
 }
 
-start().catch((err) => {
+createApp().catch((err) => {
   console.error('Failed to start Sarvagya server:', err);
   process.exit(1);
 });

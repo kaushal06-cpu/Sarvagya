@@ -1,717 +1,461 @@
 import { useCallback, useEffect, useState } from 'react';
-import {
-  Activity,
-  AlertTriangle,
-  Ban,
-  Check,
-  Database,
-  Lock,
-  Pause,
-  Play,
-  RefreshCw,
-  Sliders,
-  X,
-} from 'lucide-react';
+import { Lock, Pause, Play, RefreshCw, StepForward, Trash2 } from 'lucide-react';
 import type {
   AdminOverview,
   CrawlError,
   DomainRule,
   FrontierItem,
-  NDCGQueryResult,
-  RankingConfig,
   TakedownRequest,
-  UserProfile,
 } from '../lib/types';
-
-type AdminSection = 'overview' | 'crawler' | 'domains' | 'ranking' | 'analytics' | 'takedowns';
 
 interface AdminPayload {
   overview: AdminOverview;
-  rankingConfig: RankingConfig;
   domains: DomainRule[];
   frontier: FrontierItem[];
   crawlErrors: CrawlError[];
   takedowns: TakedownRequest[];
-  popularQueries: Array<{ query: string; count: number; avgLatency: number }>;
-  zeroResultQueries: Array<{ query: string; count: number }>;
 }
 
-export function AdminConsole({
-  token,
-  user,
-  onAdminAuth,
-}: {
-  token: string | null;
-  user: UserProfile | null;
-  onAdminAuth: (token: string, user: UserProfile) => void;
-}) {
-  const [adminConfigured, setAdminConfigured] = useState<boolean | null>(null);
+export function AdminConsole() {
+  const [envConfigured, setEnvConfigured] = useState<boolean | null>(null);
   const [passcode, setPasscode] = useState('');
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [authBusy, setAuthBusy] = useState(false);
-
-  const [section, setSection] = useState<AdminSection>('overview');
+  const [authed, setAuthed] = useState(false);
   const [data, setData] = useState<AdminPayload | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
 
-  const [seedUrl, setSeedUrl] = useState('');
-  const [blockInput, setBlockInput] = useState('');
-  const [blockReason, setBlockReason] = useState('Manual spam/malware block');
-  const [weights, setWeights] = useState<RankingConfig | null>(null);
-  const [ndcgReport, setNdcgReport] = useState<{ meanNdcg: number; queryCount: number; items: NDCGQueryResult[] } | null>(null);
-  const [evalBusy, setEvalBusy] = useState(false);
+  const [newUrl, setNewUrl] = useState('');
+  const [blockDomain, setBlockDomain] = useState('');
+  const [blockReason, setBlockReason] = useState('');
 
-  const isAdmin = Boolean(token && user?.role === 'admin');
+  const loadOverview = useCallback(async () => {
+    try {
+      const res = await fetch('/api/admin/overview', { credentials: 'include' });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (!res.ok) {
+        const body = (await res.json()) as { error?: string };
+        setError(body.error || 'Could not load overview.');
+        return;
+      }
+      const payload = (await res.json()) as AdminPayload;
+      setData(payload);
+      setAuthed(true);
+      setError(null);
+    } catch {
+      setError('Could not connect to server.');
+    }
+  }, []);
 
   useEffect(() => {
     fetch('/api/admin/status')
       .then((r) => r.json())
-      .then((s: { adminConfigured: boolean }) => setAdminConfigured(s.adminConfigured))
-      .catch(() => setAdminConfigured(true));
-  }, []);
+      .then((d: { envConfigured: boolean }) => setEnvConfigured(Boolean(d.envConfigured)))
+      .catch(() => setEnvConfigured(false));
+    loadOverview();
+  }, [loadOverview]);
 
-  const loadOverview = useCallback(async () => {
-    if (!token) return;
-    setLoading(true);
-    try {
-      const res = await fetch('/api/admin/overview', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) return;
-      const payload = (await res.json()) as AdminPayload;
-      setData(payload);
-      setWeights((prev) => prev ?? payload.rankingConfig);
-    } finally {
-      setLoading(false);
-    }
-  }, [token]);
-
-  useEffect(() => {
-    if (isAdmin) {
-      loadOverview();
-    }
-  }, [isAdmin, loadOverview]);
-
-  const handleAdminSubmit = async (e: React.FormEvent) => {
+  async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
-    setAuthError(null);
-    setAuthBusy(true);
+    setError(null);
+    setBusy(true);
     try {
-      const route = adminConfigured === false ? '/api/admin/claim' : '/api/admin/login';
-      const res = await fetch(route, {
+      const res = await fetch('/api/admin/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'sarvagya',
+        },
         body: JSON.stringify({ passcode }),
       });
-      const json = (await res.json()) as { token?: string; user?: UserProfile; error?: string };
-      if (!res.ok || !json.token || !json.user) {
-        setAuthError(json.error || 'Could not authenticate admin session.');
-        return;
+      const body = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setError(body.error || 'Authentication failed.');
+      } else {
+        setPasscode('');
+        await loadOverview();
       }
-      setPasscode('');
-      setAdminConfigured(true);
-      onAdminAuth(json.token, json.user);
+    } catch {
+      setError('Unable to reach server.');
     } finally {
-      setAuthBusy(false);
+      setBusy(false);
     }
-  };
+  }
 
-  if (!isAdmin) {
+  async function postAdmin(url: string, body?: unknown, method: 'POST' | 'PATCH' = 'POST') {
+    setNotice(null);
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await fetch(url, {
+        method,
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'sarvagya',
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const parsed = (await res.json()) as { error?: string; indexed?: number; processed?: number };
+      if (!res.ok) {
+        setError(parsed.error || 'Action failed.');
+      } else {
+        await loadOverview();
+        return parsed;
+      }
+    } catch {
+      setError('Network error.');
+    } finally {
+      setBusy(false);
+    }
+    return null;
+  }
+
+  if (!authed) {
     return (
-      <main className="mx-auto max-w-md px-6 py-16">
-        <div className="rounded-xl border border-slate-200 bg-white p-7 dark:border-[#262D38] dark:bg-[#161B22]">
-          <div className="mb-4 flex items-center gap-2.5 text-[#0F5C6E] dark:text-[#4DB6C9]">
-            <Lock className="h-5 w-5" aria-hidden="true" />
-            <h1 className="text-xl font-bold text-slate-900 dark:text-[#E6EDF3]">
-              {adminConfigured === false ? 'Set up Admin Console' : 'Admin Console Sign In'}
-            </h1>
-          </div>
-          <p className="mb-5 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-            {adminConfigured === false
-              ? 'No admin passcode is configured yet. Create a passcode (minimum 8 characters) to lock operator controls such as crawl management, blocklists, and ranking weights.'
-              : 'Enter your operator passcode to manage crawls, domain blocks, ranking weights, takedown reviews, and zero-downtime reindexing.'}
-          </p>
+      <main className="mx-auto max-w-md px-4 sm:px-6 py-16 animate-fade-up">
+        <div className="flex items-center gap-2 text-[#9A7432] dark:text-[#C9A461] text-[11px] uppercase tracking-[0.18em] mb-3">
+          <Lock className="w-3.5 h-3.5" />
+          Operator access
+        </div>
+        <h1 className="font-serif text-3xl font-normal tracking-[-0.02em] text-[#141416] dark:text-[#EDEDEF]">
+          Admin console
+        </h1>
 
-          {authError && (
-            <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300">
-              {authError}
+        {envConfigured === false ? (
+          <div className="mt-6 pt-5 border-t border-[#E5E2DC] dark:border-[#242428] space-y-3 text-[14.5px] leading-relaxed text-[#5C5A55] dark:text-[#9E9DA3]">
+            <p>
+              Admin login is locked because{' '}
+              <code className="font-mono text-[13px] text-[#141416] dark:text-[#EDEDEF]">
+                SARVAGYA_ADMIN_PASSCODE
+              </code>{' '}
+              is not configured in the server environment.
             </p>
-          )}
-
-          <form onSubmit={handleAdminSubmit} className="space-y-4">
-            <div>
-              <label htmlFor="admin-passcode" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                {adminConfigured === false ? 'New admin passcode' : 'Admin passcode'}
-              </label>
-              <input
-                id="admin-passcode"
-                type="password"
-                required
-                minLength={adminConfigured === false ? 8 : 1}
-                value={passcode}
-                onChange={(e) => setPasscode(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:border-[#0F5C6E] focus:outline-none dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
-              />
-            </div>
+            <p>
+              Add <code className="font-mono text-[13px]">SARVAGYA_ADMIN_PASSCODE</code> to your
+              server <code className="font-mono text-[13px]">.env</code> (or Settings → Secrets) and
+              restart the server. First-visitor claiming has been removed.
+            </p>
+          </div>
+        ) : (
+          <form onSubmit={handleLogin} className="mt-6 space-y-4">
+            <p className="text-[14px] text-[#5C5A55] dark:text-[#9E9DA3]">
+              Enter the passcode configured via <code className="font-mono text-[12.5px]">SARVAGYA_ADMIN_PASSCODE</code>.
+            </p>
+            <input
+              type="password"
+              required
+              value={passcode}
+              onChange={(e) => setPasscode(e.target.value)}
+              placeholder="Passcode"
+              className="w-full px-3.5 py-2.5 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] focus:border-[#9A7432] dark:focus:border-[#C9A461] text-[14.5px] text-[#141416] dark:text-[#EDEDEF] focus:outline-none"
+            />
+            {error && <p className="text-[13px] text-[#9A7432] dark:text-[#C9A461]">{error}</p>}
             <button
               type="submit"
-              disabled={authBusy}
-              className="w-full rounded-lg bg-[#0F5C6E] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#0B4755] disabled:opacity-60 dark:bg-[#4DB6C9] dark:text-[#0D1117] dark:hover:bg-[#6BC4D4]"
+              disabled={busy}
+              className="w-full py-2.5 bg-[#141416] dark:bg-[#EDEDEF] text-[#FAF9F6] dark:text-[#0A0A0B] text-[14px] font-medium hover:bg-[#9A7432] dark:hover:bg-[#C9A461] transition-colors cursor-pointer"
             >
-              {authBusy ? 'Verifying…' : adminConfigured === false ? 'Claim & open console' : 'Open Admin Console'}
+              {busy ? 'Verifying…' : 'Sign in'}
             </button>
           </form>
-        </div>
+        )}
       </main>
     );
   }
 
-  const runAction = async (path: string, init: RequestInit, successMsg: string) => {
-    setNotice(null);
-    const res = await fetch(path, {
-      ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-        ...(init.headers || {}),
-      },
-    });
-    const json = (await res.json()) as { error?: string };
-    if (!res.ok) {
-      setNotice(json.error || 'Action failed');
-      return;
-    }
-    setNotice(successMsg);
-    await loadOverview();
-  };
-
-  const runNdcgEval = async () => {
-    setEvalBusy(true);
-    setNotice(null);
-    try {
-      const res = await fetch('/api/admin/ndcg', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const report = (await res.json()) as { meanNdcg: number; queryCount: number; items: NDCGQueryResult[] };
-        setNdcgReport(report);
-        setNotice(`Evaluated ${report.queryCount} multilingual queries — Mean NDCG@10: ${report.meanNdcg.toFixed(4)}`);
-      }
-    } finally {
-      setEvalBusy(false);
-    }
-  };
-
-  const navItems: Array<{ id: AdminSection; label: string; icon: typeof Activity }> = [
-    { id: 'overview', label: 'Overview', icon: Activity },
-    { id: 'crawler', label: 'Crawler & Frontier', icon: Database },
-    { id: 'domains', label: 'Domains & Blocks', icon: Ban },
-    { id: 'ranking', label: 'Ranking & NDCG@10', icon: Sliders },
-    { id: 'analytics', label: 'Queries & Errors', icon: AlertTriangle },
-    { id: 'takedowns', label: 'Takedown Queue', icon: RefreshCw },
-  ];
-
   const ov = data?.overview;
 
   return (
-    <div className="mx-auto flex max-w-[1280px] flex-col gap-8 px-6 py-8 lg:flex-row">
-      {/* Sidebar */}
-      <aside className="w-full shrink-0 lg:w-60">
-        <p className="mb-3 px-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
-          Operations
-        </p>
-        <nav aria-label="Admin sections" className="flex flex-row flex-wrap gap-1 lg:flex-col">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSection(item.id)}
-                className={`flex items-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
-                  active
-                    ? 'bg-[#0F5C6E] text-white dark:bg-[#4DB6C9] dark:text-[#0D1117]'
-                    : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-      </aside>
+    <main className="mx-auto max-w-5xl px-4 sm:px-6 py-10 sm:py-14 space-y-10 animate-fade-up">
+      <div className="flex flex-wrap items-end justify-between gap-4 pb-6 border-b border-[#E5E2DC] dark:border-[#242428]">
+        <div>
+          <p className="text-[11px] uppercase tracking-[0.18em] text-[#9A7432] dark:text-[#C9A461] font-medium mb-2">
+            Operations
+          </p>
+          <h1 className="font-serif text-3xl sm:text-4xl font-normal tracking-[-0.02em] text-[#141416] dark:text-[#EDEDEF]">
+            Admin console
+          </h1>
+        </div>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={loadOverview}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[13px] border border-[#DFDBD2] dark:border-[#26262B] cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => postAdmin('/api/admin/cache/clear').then(() => setNotice('SQLite cache cleared.'))}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[13px] border border-[#DFDBD2] dark:border-[#26262B] cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Clear cache
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              await postAdmin('/api/admin/logout');
+              setAuthed(false);
+              setData(null);
+            }}
+            className="px-3 py-1.5 text-[13px] text-[#6A6760] dark:text-[#8E8D96] hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer"
+          >
+            Sign out
+          </button>
+        </div>
+      </div>
 
-      {/* Main Content */}
-      <main className="min-w-0 flex-1">
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4 dark:border-[#262D38]">
+      {notice && <p className="text-[13px] text-[#9A7432] dark:text-[#C9A461]">{notice}</p>}
+      {error && <p className="text-[13px] text-[#9A7432] dark:text-[#C9A461]">{error}</p>}
+
+      {ov && (
+        <section className="grid grid-cols-2 sm:grid-cols-4 gap-y-6 gap-x-8 pb-8 border-b border-[#E5E2DC] dark:border-[#242428]">
           <div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-[#E6EDF3]">
-              Sarvagya Admin Console
-            </h1>
-            {ov && (
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Alias <span className="font-mono">{ov.indexAlias}</span> →{' '}
-                <span className="font-mono">{ov.activeIndex}</span> ·{' '}
-                <span className="tabular-nums">{ov.indexSize} indexed docs</span>
-              </p>
-            )}
+            <p className="text-[11.5px] uppercase tracking-[0.12em] text-[#7A766E] dark:text-[#7E7D86]">
+              Live Search
+            </p>
+            <p className="mt-1 font-serif text-xl text-[#141416] dark:text-[#EDEDEF]">
+              {ov.tavilyConfigured ? 'Tavily ready' : 'Missing key'}
+            </p>
           </div>
+          <div>
+            <p className="text-[11.5px] uppercase tracking-[0.12em] text-[#7A766E] dark:text-[#7E7D86]">
+              AI Overview
+            </p>
+            <p className="mt-1 font-serif text-xl text-[#141416] dark:text-[#EDEDEF]">
+              {ov.geminiConfigured ? ov.geminiModel : 'Missing key'}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11.5px] uppercase tracking-[0.12em] text-[#7A766E] dark:text-[#7E7D86]">
+              Cached / Queries
+            </p>
+            <p className="mt-1 font-serif text-xl tabular-nums text-[#141416] dark:text-[#EDEDEF]">
+              {ov.cacheEntries} / {ov.totalQueries}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11.5px] uppercase tracking-[0.12em] text-[#7A766E] dark:text-[#7E7D86]">
+              Feedback (Up / Down)
+            </p>
+            <p className="mt-1 font-serif text-xl tabular-nums text-[#141416] dark:text-[#EDEDEF]">
+              {ov.feedbackUp} / {ov.feedbackDown}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11.5px] uppercase tracking-[0.12em] text-[#7A766E] dark:text-[#7E7D86]">
+              Local Index
+            </p>
+            <p className="mt-1 font-serif text-xl tabular-nums text-[#141416] dark:text-[#EDEDEF]">
+              {ov.localIndexSize} {ov.localIndexEnabled ? '(on)' : '(opt-in off)'}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11.5px] uppercase tracking-[0.12em] text-[#7A766E] dark:text-[#7E7D86]">
+              P95 Latency
+            </p>
+            <p className="mt-1 font-serif text-xl tabular-nums text-[#141416] dark:text-[#EDEDEF]">
+              {ov.p95LatencyMs} ms
+            </p>
+          </div>
+          <div>
+            <p className="text-[11.5px] uppercase tracking-[0.12em] text-[#7A766E] dark:text-[#7E7D86]">
+              Blocked Domains
+            </p>
+            <p className="mt-1 font-serif text-xl tabular-nums text-[#141416] dark:text-[#EDEDEF]">
+              {ov.blockedDomainCount}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11.5px] uppercase tracking-[0.12em] text-[#7A766E] dark:text-[#7E7D86]">
+              Pending Takedowns
+            </p>
+            <p className="mt-1 font-serif text-xl tabular-nums text-[#141416] dark:text-[#EDEDEF]">
+              {ov.pendingTakedowns}
+            </p>
+          </div>
+        </section>
+      )}
+
+      {/* Optional local crawler controls */}
+      <section className="space-y-4 pb-8 border-b border-[#E5E2DC] dark:border-[#242428]">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <h2 className="font-serif text-2xl font-normal text-[#141416] dark:text-[#EDEDEF]">
+            Optional local crawler
+          </h2>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => runAction('/api/admin/reindex', { method: 'POST' }, 'Zero-downtime alias swap reindex completed.')}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:border-[#0F5C6E] hover:text-[#0F5C6E] dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-200 dark:hover:border-[#4DB6C9]"
+              onClick={() =>
+                postAdmin(ov?.crawlerRunning ? '/api/admin/crawl/pause' : '/api/admin/crawl/start')
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] border border-[#DFDBD2] dark:border-[#26262B] cursor-pointer"
             >
-              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              Reindex alias swap
+              {ov?.crawlerRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {ov?.crawlerRunning ? 'Pause' : 'Start'}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                postAdmin('/api/admin/crawl/step').then((r) => {
+                  if (r) setNotice(`Processed ${r.processed ?? 0}, indexed ${r.indexed ?? 0}.`);
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] border border-[#DFDBD2] dark:border-[#26262B] cursor-pointer"
+            >
+              <StepForward className="w-3.5 h-3.5" /> Step
             </button>
           </div>
         </div>
 
-        {notice && (
-          <div role="status" className="mb-5 rounded-lg border border-slate-200 bg-slate-100 px-4 py-2.5 text-sm text-slate-800 dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-200">
-            {notice}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!newUrl.trim()) return;
+            postAdmin('/api/admin/urls', { url: newUrl.trim() }).then((r) => {
+              if (r) {
+                setNewUrl('');
+                setNotice('Queued URL for optional local crawler.');
+              }
+            });
+          }}
+          className="flex flex-col sm:flex-row gap-2.5"
+        >
+          <input
+            type="url"
+            value={newUrl}
+            onChange={(e) => setNewUrl(e.target.value)}
+            placeholder="https://example.org/article"
+            className="flex-1 px-3.5 py-2 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] text-[14px] focus:outline-none focus:border-[#9A7432]"
+          />
+          <button
+            type="submit"
+            className="px-4 py-2 bg-[#141416] dark:bg-[#EDEDEF] text-[#FAF9F6] dark:text-[#0A0A0B] text-[13.5px] font-medium cursor-pointer"
+          >
+            Enqueue URL
+          </button>
+        </form>
+      </section>
+
+      {/* Domain blocklist */}
+      <section className="space-y-4 pb-8 border-b border-[#E5E2DC] dark:border-[#242428]">
+        <h2 className="font-serif text-2xl font-normal text-[#141416] dark:text-[#EDEDEF]">
+          Domain blocklist
+        </h2>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!blockDomain.trim()) return;
+            postAdmin('/api/admin/domains/block', {
+              domain: blockDomain.trim(),
+              blocked: true,
+              reason: blockReason.trim() || 'Blocked by operator',
+            }).then((r) => {
+              if (r) {
+                setBlockDomain('');
+                setBlockReason('');
+                setNotice('Domain blocked from live and local results.');
+              }
+            });
+          }}
+          className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+        >
+          <input
+            type="text"
+            value={blockDomain}
+            onChange={(e) => setBlockDomain(e.target.value)}
+            placeholder="spam-domain.example"
+            className="px-3.5 py-2 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] text-[14px] focus:outline-none"
+          />
+          <input
+            type="text"
+            value={blockReason}
+            onChange={(e) => setBlockReason(e.target.value)}
+            placeholder="Reason"
+            className="px-3.5 py-2 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] text-[14px] focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="px-4 py-2 border border-[#141416] dark:border-[#EDEDEF] text-[13.5px] font-medium cursor-pointer"
+          >
+            Block domain
+          </button>
+        </form>
+
+        {data && data.domains.length > 0 && (
+          <div className="divide-y divide-[#ECE9E1] dark:divide-[#1D1D21] text-[13.5px]">
+            {data.domains.slice(0, 12).map((d) => (
+              <div key={d.domain} className="py-2.5 flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <span className="font-mono text-[#141416] dark:text-[#EDEDEF]">{d.domain}</span>
+                  <span className="ml-2 text-[#7A766E] dark:text-[#7E7D86]">
+                    {d.blocked ? `Blocked · ${d.reason || 'policy'}` : `${d.pageCount} local pages`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    postAdmin('/api/admin/domains/block', {
+                      domain: d.domain,
+                      blocked: !d.blocked,
+                      reason: d.blocked ? '' : 'Blocked by operator',
+                    })
+                  }
+                  className="text-[12.5px] underline underline-offset-4 text-[#5C5A55] dark:text-[#9E9DA3] hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer"
+                >
+                  {d.blocked ? 'Unblock' : 'Block'}
+                </button>
+              </div>
+            ))}
           </div>
         )}
+      </section>
 
-        {loading && !data ? (
-          <p className="text-sm text-slate-500 dark:text-slate-400">Loading operational metrics…</p>
-        ) : !ov || !data ? null : (
-          <>
-            {section === 'overview' && (
-              <div className="space-y-6">
-                <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                  {[
-                    { label: 'Indexed pages', value: ov.indexSize },
-                    { label: 'Media items', value: ov.mediaSize },
-                    { label: 'Frontier queued', value: ov.frontierQueued },
-                    { label: 'Blocked domains', value: ov.blockedDomainCount },
-                    { label: 'Total queries', value: ov.totalQueries },
-                    { label: 'Zero-result queries', value: ov.zeroResultCount },
-                    { label: 'p95 latency', value: `${ov.p95LatencyMs} ms` },
-                    { label: 'Cache hit rate', value: `${ov.cacheHitRate}%` },
-                  ].map((m) => (
-                    <div
-                      key={m.label}
-                      className="rounded-xl border border-slate-200 bg-white p-4 dark:border-[#262D38] dark:bg-[#161B22]"
-                    >
-                      <div className="text-xs text-slate-500 dark:text-slate-400">{m.label}</div>
-                      <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-[#E6EDF3]">
-                        {m.value}
-                      </div>
-                    </div>
-                  ))}
+      {/* Takedowns */}
+      <section className="space-y-4">
+        <h2 className="font-serif text-2xl font-normal text-[#141416] dark:text-[#EDEDEF]">
+          Takedown requests
+        </h2>
+        {!data || data.takedowns.length === 0 ? (
+          <p className="text-[14px] text-[#6A6760] dark:text-[#8E8D96]">No takedown requests.</p>
+        ) : (
+          <div className="divide-y divide-[#ECE9E1] dark:divide-[#1D1D21]">
+            {data.takedowns.map((t) => (
+              <div key={t.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="min-w-0 space-y-1">
+                  <p className="font-mono text-[13px] truncate text-[#141416] dark:text-[#EDEDEF]">
+                    {t.targetUrl}
+                  </p>
+                  <p className="text-[12.5px] text-[#6A6760] dark:text-[#8E8D96]">
+                    {t.reason} · {t.requesterEmail} · {t.status}
+                  </p>
                 </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-[#262D38] dark:bg-[#161B22]">
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                      Crawler status: {ov.crawlerRunning ? 'Running' : 'Paused'}
-                    </h2>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      SSRF protection active · Obeys robots.txt · SHA-256 & 64-bit SimHash dedup
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {ov.crawlerRunning ? (
-                      <button
-                        type="button"
-                        onClick={() => runAction('/api/admin/crawl/pause', { method: 'POST' }, 'Crawler paused.')}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:border-[#262D38] dark:text-slate-200 dark:hover:bg-slate-800"
-                      >
-                        <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                        Pause crawl
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => runAction('/api/admin/crawl/start', { method: 'POST' }, 'Crawler started.')}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F5C6E] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0B4755] dark:bg-[#4DB6C9] dark:text-[#0D1117]"
-                      >
-                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                        Start crawl
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {section === 'crawler' && (
-              <div className="space-y-6">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    runAction(
-                      '/api/admin/urls',
-                      { method: 'POST', body: JSON.stringify({ url: seedUrl, priority: 95 }) },
-                      `Queued ${seedUrl} in frontier.`,
-                    );
-                    setSeedUrl('');
-                  }}
-                  className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:flex-row dark:border-[#262D38] dark:bg-[#161B22]"
-                >
-                  <input
-                    type="url"
-                    required
-                    placeholder="https://example.org/article"
-                    value={seedUrl}
-                    onChange={(e) => setSeedUrl(e.target.value)}
-                    aria-label="Seed URL to crawl"
-                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-[#0F5C6E] focus:outline-none dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
-                  />
+                <div className="flex items-center gap-3 shrink-0">
                   <button
-                    type="submit"
-                    className="whitespace-nowrap rounded-lg bg-[#0F5C6E] px-4 py-2 text-sm font-medium text-white hover:bg-[#0B4755] dark:bg-[#4DB6C9] dark:text-[#0D1117]"
+                    type="button"
+                    onClick={() => postAdmin(`/api/admin/takedowns/${t.id}`, { status: 'approved' }, 'PATCH')}
+                    className="text-[12.5px] underline underline-offset-4 text-[#9A7432] dark:text-[#C9A461] cursor-pointer"
                   >
-                    Submit URL
+                    Approve
                   </button>
                   <button
                     type="button"
-                    onClick={() => runAction('/api/admin/crawl/step', { method: 'POST' }, 'Processed frontier batch.')}
-                    className="whitespace-nowrap rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-[#262D38] dark:text-slate-200 dark:hover:bg-slate-800"
+                    onClick={() => postAdmin(`/api/admin/takedowns/${t.id}`, { status: 'rejected' }, 'PATCH')}
+                    className="text-[12.5px] underline underline-offset-4 text-[#6A6760] dark:text-[#8E8D96] cursor-pointer"
                   >
-                    Crawl batch
+                    Reject
                   </button>
-                </form>
-
-                <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-[#262D38] dark:bg-[#161B22]">
-                  <table className="w-full min-w-[600px] text-left text-xs">
-                    <thead className="border-b border-slate-200 text-slate-500 dark:border-[#262D38] dark:text-slate-400">
-                      <tr>
-                        <th className="px-4 py-3 font-medium">URL</th>
-                        <th className="px-4 py-3 font-medium">Status</th>
-                        <th className="px-4 py-3 text-right font-medium">Priority</th>
-                        <th className="px-4 py-3 text-right font-medium">HTTP</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-[#262D38]">
-                      {data.frontier.map((item) => (
-                        <tr key={item.id}>
-                          <td className="max-w-[360px] truncate px-4 py-2.5 text-slate-800 dark:text-slate-200">
-                            {item.url}
-                          </td>
-                          <td className="px-4 py-2.5 font-medium text-slate-600 dark:text-slate-300">
-                            {item.status}
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                            {item.priority}
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                            {item.httpStatus ?? '—'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
                 </div>
               </div>
-            )}
-
-            {section === 'domains' && (
-              <div className="space-y-6">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    runAction(
-                      '/api/admin/domains/block',
-                      { method: 'POST', body: JSON.stringify({ domain: blockInput, blocked: true, reason: blockReason }) },
-                      `Blocked domain ${blockInput}.`,
-                    );
-                    setBlockInput('');
-                  }}
-                  className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:grid-cols-3 dark:border-[#262D38] dark:bg-[#161B22]"
-                >
-                  <input
-                    type="text"
-                    required
-                    placeholder="spam-domain.example"
-                    value={blockInput}
-                    onChange={(e) => setBlockInput(e.target.value)}
-                    aria-label="Domain to block"
-                    className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-[#0F5C6E] focus:outline-none dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
-                  />
-                  <input
-                    type="text"
-                    value={blockReason}
-                    onChange={(e) => setBlockReason(e.target.value)}
-                    aria-label="Block reason"
-                    className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-[#0F5C6E] focus:outline-none dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700"
-                  >
-                    Block domain
-                  </button>
-                </form>
-
-                <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-[#262D38] dark:bg-[#161B22]">
-                  <table className="w-full min-w-[540px] text-left text-xs">
-                    <thead className="border-b border-slate-200 text-slate-500 dark:border-[#262D38] dark:text-slate-400">
-                      <tr>
-                        <th className="px-4 py-3 font-medium">Domain</th>
-                        <th className="px-4 py-3 text-right font-medium">Pages</th>
-                        <th className="px-4 py-3 font-medium">Policy</th>
-                        <th className="px-4 py-3 text-right font-medium">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-[#262D38]">
-                      {data.domains.map((d) => (
-                        <tr key={d.domain}>
-                          <td className="px-4 py-2.5 font-medium text-slate-800 dark:text-slate-200">{d.domain}</td>
-                          <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">{d.pageCount}</td>
-                          <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
-                            {d.blocked ? `Blocked — ${d.reason || 'policy'}` : 'Allowed'}
-                          </td>
-                          <td className="px-4 py-2.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                runAction(
-                                  '/api/admin/domains/block',
-                                  { method: 'POST', body: JSON.stringify({ domain: d.domain, blocked: !d.blocked, reason: d.blocked ? '' : 'Blocked by operator' }) },
-                                  d.blocked ? `Unblocked ${d.domain}.` : `Blocked ${d.domain}.`,
-                                )
-                              }
-                              className="font-medium text-[#0F5C6E] hover:underline dark:text-[#4DB6C9]"
-                            >
-                              {d.blocked ? 'Unblock' : 'Block'}
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-
-            {section === 'ranking' && weights && (
-              <div className="space-y-6">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    runAction(
-                      '/api/admin/ranking',
-                      { method: 'PUT', body: JSON.stringify(weights) },
-                      'Updated ranking weights live and cleared query cache.',
-                    );
-                  }}
-                  className="rounded-xl border border-slate-200 bg-white p-5 dark:border-[#262D38] dark:bg-[#161B22]"
-                >
-                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                      Configurable Ranking Weights
-                    </h2>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={runNdcgEval}
-                        disabled={evalBusy}
-                        className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-800 hover:border-[#0F5C6E] dark:border-[#262D38] dark:text-slate-200"
-                      >
-                        {evalBusy ? 'Evaluating…' : 'Run 50-query NDCG@10'}
-                      </button>
-                      <button
-                        type="submit"
-                        className="rounded-lg bg-[#0F5C6E] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0B4755] dark:bg-[#4DB6C9] dark:text-[#0D1117]"
-                      >
-                        Save weights
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3">
-                    {([
-                      ['titleBoost', 'Title boost', 0.1],
-                      ['headingsBoost', 'Headings boost', 0.1],
-                      ['urlBoost', 'URL boost', 0.1],
-                      ['anchorBoost', 'Anchor text boost', 0.1],
-                      ['bodyBoost', 'Body boost', 0.1],
-                      ['pagerankWeight', 'PageRank weight', 0.1],
-                      ['freshnessWeight', 'Freshness weight', 0.05],
-                      ['freshnessHalfLifeDays', 'Freshness half-life (days)', 1],
-                      ['spamPenaltyWeight', 'Spam penalty', 0.1],
-                      ['maxPerDomain', 'Max results / domain', 1],
-                      ['bm25K1', 'BM25 k1', 0.05],
-                      ['bm25B', 'BM25 b', 0.05],
-                    ] as Array<[keyof RankingConfig, string, number]>).map(([key, label, step]) => (
-                      <label key={key} className="block text-xs">
-                        <span className="mb-1 block text-slate-600 dark:text-slate-400">{label}</span>
-                        <input
-                          type="number"
-                          step={step}
-                          value={weights[key]}
-                          onChange={(e) =>
-                            setWeights({ ...weights, [key]: Number(e.target.value) })
-                          }
-                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono tabular-nums text-slate-900 focus:border-[#0F5C6E] focus:outline-none dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
-                        />
-                      </label>
-                    ))}
-                  </div>
-                </form>
-
-                {ndcgReport && (
-                  <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-[#262D38] dark:bg-[#161B22]">
-                    <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-                      <h3 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                        50-Query Multilingual NDCG@10 Report
-                      </h3>
-                      <span className="font-mono text-lg font-semibold tabular-nums text-[#0F5C6E] dark:text-[#4DB6C9]">
-                        Mean NDCG@10: {ndcgReport.meanNdcg.toFixed(4)}
-                      </span>
-                    </div>
-                    <div className="max-h-72 overflow-y-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="border-b border-slate-200 text-slate-500 dark:border-[#262D38] dark:text-slate-400">
-                          <tr>
-                            <th className="py-2 font-medium">Query</th>
-                            <th className="py-2 font-medium">Lang</th>
-                            <th className="py-2 text-right font-medium">NDCG@10</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-[#262D38]">
-                          {ndcgReport.items.map((row) => (
-                            <tr key={row.query}>
-                              <td className="py-1.5 text-slate-800 dark:text-slate-200">{row.query}</td>
-                              <td className="py-1.5 uppercase text-slate-500 dark:text-slate-400">{row.language}</td>
-                              <td className="py-1.5 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                                {row.ndcgAt10.toFixed(3)}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {section === 'analytics' && (
-              <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-                <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-[#262D38] dark:bg-[#161B22]">
-                  <h2 className="mb-3 text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                    Popular queries
-                  </h2>
-                  {data.popularQueries.length === 0 ? (
-                    <p className="text-xs text-slate-500">No queries logged yet.</p>
-                  ) : (
-                    <ul className="divide-y divide-slate-100 text-xs dark:divide-[#262D38]">
-                      {data.popularQueries.map((pq) => (
-                        <li key={pq.query} className="flex items-center justify-between py-2">
-                          <span className="text-slate-800 dark:text-slate-200">{pq.query}</span>
-                          <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                            {pq.count}× · {pq.avgLatency} ms
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-
-                <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-[#262D38] dark:bg-[#161B22]">
-                  <h2 className="mb-3 text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                    Zero-result queries
-                  </h2>
-                  {data.zeroResultQueries.length === 0 ? (
-                    <p className="text-xs text-slate-500">No zero-result gaps recorded.</p>
-                  ) : (
-                    <ul className="divide-y divide-slate-100 text-xs dark:divide-[#262D38]">
-                      {data.zeroResultQueries.map((zq) => (
-                        <li key={zq.query} className="flex items-center justify-between py-2">
-                          <span className="text-slate-800 dark:text-slate-200">{zq.query}</span>
-                          <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400">{zq.count}×</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-
-                <div className="rounded-xl border border-slate-200 bg-white p-5 md:col-span-2 dark:border-[#262D38] dark:bg-[#161B22]">
-                  <h2 className="mb-3 text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                    Recent crawl errors
-                  </h2>
-                  {data.crawlErrors.length === 0 ? (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">No crawl errors recorded.</p>
-                  ) : (
-                    <ul className="divide-y divide-slate-100 text-xs dark:divide-[#262D38]">
-                      {data.crawlErrors.map((er) => (
-                        <li key={er.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                          <span className="truncate text-slate-800 dark:text-slate-200">{er.url}</span>
-                          <span className="text-red-700 dark:text-red-400">{er.reason}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {section === 'takedowns' && (
-              <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-[#262D38] dark:bg-[#161B22]">
-                <h2 className="mb-3 text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                  Takedown / Removal Requests
-                </h2>
-                {data.takedowns.length === 0 ? (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">No removal requests pending.</p>
-                ) : (
-                  <div className="divide-y divide-slate-100 dark:divide-[#262D38]">
-                    {data.takedowns.map((td) => (
-                      <div key={td.id} className="flex flex-col justify-between gap-3 py-3 sm:flex-row sm:items-center">
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium text-slate-900 dark:text-[#E6EDF3]">{td.targetUrl}</p>
-                          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                            {td.reason} · {td.requesterEmail} · Status: {td.status}
-                          </p>
-                          <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">{td.details}</p>
-                        </div>
-                        {td.status === 'pending' && (
-                          <div className="flex shrink-0 items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                runAction(
-                                  `/api/admin/takedowns/${td.id}`,
-                                  { method: 'PATCH', body: JSON.stringify({ status: 'approved' }) },
-                                  `Approved takedown for ${td.targetUrl} and reindexed.`,
-                                )
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg bg-[#0F5C6E] px-3 py-1.5 text-xs font-medium text-white dark:bg-[#4DB6C9] dark:text-[#0D1117]"
-                            >
-                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                runAction(
-                                  `/api/admin/takedowns/${td.id}`,
-                                  { method: 'PATCH', body: JSON.stringify({ status: 'rejected' }) },
-                                  `Rejected takedown request ${td.id}.`,
-                                )
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-[#262D38] dark:text-slate-300"
-                            >
-                              <X className="h-3.5 w-3.5" aria-hidden="true" />
-                              Reject
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </>
+            ))}
+          </div>
         )}
-      </main>
-    </div>
+      </section>
+    </main>
   );
 }

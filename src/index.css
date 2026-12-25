@@ -2,32 +2,38 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-display: "Plus Jakarta Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", system-ui, sans-serif;
-  --font-sans: "DM Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", system-ui, sans-serif;
+  --font-serif: "Fraunces", "Cormorant Garamond", "Noto Sans Devanagari", "Noto Sans Gujarati", Georgia, serif;
+  --font-display: "Cormorant Garamond", "Fraunces", "Noto Sans Devanagari", "Noto Sans Gujarati", Georgia, serif;
+  --font-sans: "DM Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --color-sarvagya-accent: #0F5C6E;
-  --color-sarvagya-accent-hover: #0B4755;
-  --color-sarvagya-accent-dark: #4DB6C9;
-  --color-sarvagya-ochre: #B45309;
-  --color-sarvagya-canvas: #F7F8FA;
-  --color-sarvagya-canvas-dark: #0D1117;
-  --color-sarvagya-surface: #FFFFFF;
-  --color-sarvagya-surface-dark: #161B22;
+  --color-gold: #9A7432;
+  --color-gold-dark: #C9A461;
+  --color-ink: #141416;
+  --color-paper: #FAF9F6;
+  --color-obsidian: #0A0A0B;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    background-color: #FAF9F6;
+    color: #141416;
   }
 
-  h1, h2, h3, h4 {
-    font-family: var(--font-display);
+  html.dark {
+    background-color: #0A0A0B;
+    color: #EDEDEF;
+  }
+
+  h1, h2, h3 {
+    font-family: var(--font-serif);
+    text-wrap: balance;
   }
 
   .dark body {
-    letter-spacing: 0.005em;
+    letter-spacing: 0.004em;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -44,15 +50,36 @@
   font-variant-numeric: tabular-nums;
 }
 
-mark.sarvagya-mark {
-  background-color: rgba(15, 92, 110, 0.12);
-  color: inherit;
-  font-weight: 600;
-  border-radius: 3px;
-  padding: 0 2px;
+@keyframes sarvagya-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
-.dark mark.sarvagya-mark {
-  background-color: rgba(77, 182, 201, 0.22);
-  color: #E6EDF3;
+.animate-fade-up {
+  animation: sarvagya-fade-up 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes sarvagya-caret {
+  0%, 45% { opacity: 1; }
+  55%, 100% { opacity: 0.15; }
+}
+
+.streaming-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.12em;
+  background-color: #9A7432;
+  animation: sarvagya-caret 900ms ease-in-out infinite;
+}
+
+.dark .streaming-caret {
+  background-color: #C9A461;
 }

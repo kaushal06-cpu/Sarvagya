@@ -1,73 +1,71 @@
 import { useState } from 'react';
-import { CheckCircle2, Shield, Trash2 } from 'lucide-react';
+import { Check } from 'lucide-react';
 
-export function PrivacyPolicyPage({ onOpenTakedown }: { onOpenTakedown: () => void }) {
+export function PrivacyPage() {
   return (
-    <main className="mx-auto max-w-3xl px-6 py-12">
-      <div className="mb-8 flex items-center gap-3 text-[#0F5C6E] dark:text-[#4DB6C9]">
-        <Shield className="h-6 w-6" aria-hidden="true" />
-        <h1 className="text-3xl font-bold tracking-tight text-slate-900 dark:text-[#E6EDF3]">
-          Privacy Policy
-        </h1>
-      </div>
-
-      <p className="mb-8 max-w-[68ch] text-base leading-relaxed text-slate-600 dark:text-slate-300">
-        Sarvagya is designed so searching the web never requires an account, cross-site tracking
-        cookies, or behavioral advertising profiles.
+    <main className="mx-auto max-w-2xl px-4 sm:px-6 py-12 sm:py-16 animate-fade-up">
+      <p className="text-[11px] uppercase tracking-[0.18em] text-[#9A7432] dark:text-[#C9A461] font-medium mb-3">
+        Privacy Notice
       </p>
+      <h1 className="font-serif text-3xl sm:text-4xl font-normal tracking-[-0.02em] text-[#141416] dark:text-[#EDEDEF] mb-6">
+        How Sarvagya handles your searches
+      </h1>
 
-      <div className="space-y-8 divide-y divide-slate-200 dark:divide-[#262D38]">
-        <section className="pt-0">
-          <h2 className="mb-2 text-lg font-semibold text-slate-900 dark:text-[#E6EDF3]">
-            1. Search without login
+      <div className="space-y-8 text-[15px] leading-[1.72] text-[#3D3B37] dark:text-[#C8C7CE]">
+        <section className="pb-6 border-b border-[#ECE9E1] dark:border-[#1D1D21]">
+          <h2 className="font-serif text-[21px] text-[#141416] dark:text-[#EDEDEF] mb-2">
+            Third-party search and AI processing
           </h2>
-          <p className="max-w-[68ch] text-[15px] leading-relaxed text-slate-600 dark:text-slate-300">
-            All search tabs (All, Images, Videos, News), autocomplete suggestions, instant answers,
-            and explain-score views work completely signed out. We never set third-party advertising
-            cookies or sell query logs.
+          <p>
+            To retrieve live web results, images, videos, and news, Sarvagya sends your search
+            query to <strong>Tavily</strong>. To interpret queries in any language or script,
+            rewrite them, and generate grounded AI Overviews with citations, Sarvagya sends your
+            query and retrieved source excerpts to <strong>Google (Gemini API)</strong> from our
+            server.
+          </p>
+          <p className="mt-3">
+            <strong>Important disclosure:</strong> If the server is configured with a free-tier
+            Gemini API key, Google may retain and use submitted prompts and outputs to improve its
+            products and models in accordance with Google’s Gemini API terms. Avoid submitting
+            passwords, financial numbers, or confidential personal records in search queries.
           </p>
         </section>
 
-        <section className="pt-6">
-          <h2 className="mb-2 text-lg font-semibold text-slate-900 dark:text-[#E6EDF3]">
-            2. Minimal operational data
+        <section className="pb-6 border-b border-[#ECE9E1] dark:border-[#1D1D21]">
+          <h2 className="font-serif text-[21px] text-[#141416] dark:text-[#EDEDEF] mb-2">
+            Search history stays in your browser
           </h2>
-          <p className="max-w-[68ch] text-[15px] leading-relaxed text-slate-600 dark:text-slate-300">
-            To measure response latency and identify zero-result search gaps, the server stores
-            short anonymized aggregate query counts without associating them with your IP address or
-            browser fingerprint.
+          <p>
+            Sarvagya works without signing in. Your recent searches and History page are saved
+            locally inside your browser’s <code className="font-mono text-[13px]">localStorage</code>.
+            You can pause recording, filter, delete individual entries, or wipe the entire history
+            at any time.
           </p>
         </section>
 
-        <section className="pt-6">
-          <h2 className="mb-2 text-lg font-semibold text-slate-900 dark:text-[#E6EDF3]">
-            3. Optional accounts and history control
+        <section className="pb-6 border-b border-[#ECE9E1] dark:border-[#1D1D21]">
+          <h2 className="font-serif text-[21px] text-[#141416] dark:text-[#EDEDEF] mb-2">
+            No cross-user query suggestions
           </h2>
-          <p className="max-w-[68ch] text-[15px] leading-relaxed text-slate-600 dark:text-slate-300">
-            If you choose to create an optional account, your password is salted and hashed with
-            scrypt on the server. Session tokens remain strictly in browser memory during your visit.
-            You may pause search history recording or permanently delete all saved entries at any
-            time from the Account menu.
+          <p>
+            Sarvagya never exposes other visitors’ queries as autocomplete suggestions. Server-side
+            operational metrics store only aggregate latency and result counts — never raw query
+            strings. Repeated responses are temporarily cached in SQLite with a short TTL to
+            improve speed and avoid redundant upstream calls.
           </p>
         </section>
 
-        <section className="pt-6">
-          <h2 className="mb-2 text-lg font-semibold text-slate-900 dark:text-[#E6EDF3]">
-            4. Original sources and removal rights
+        <section>
+          <h2 className="font-serif text-[21px] text-[#141416] dark:text-[#EDEDEF] mb-2">
+            Optional accounts and cookies
           </h2>
-          <p className="max-w-[68ch] text-[15px] leading-relaxed text-slate-600 dark:text-slate-300">
-            Sarvagya displays only short text snippets and thumbnails and links directly to original
-            publishers. Website owners respect robots.txt exclusions and can request urgent content
-            removal through our takedown form.
+          <p>
+            If you choose to create an optional account, your password is salted and hashed with{' '}
+            <code className="font-mono text-[13px]">scrypt</code>. Session cookies are{' '}
+            <code className="font-mono text-[13px]">HttpOnly</code>, backed by SQLite so sign-ins
+            persist across refreshes and restarts, and never used for advertising or cross-site
+            tracking.
           </p>
-          <button
-            type="button"
-            onClick={onOpenTakedown}
-            className="mt-4 inline-flex items-center gap-2 rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:border-[#0F5C6E] hover:text-[#0F5C6E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] dark:border-[#262D38] dark:text-slate-200 dark:hover:border-[#4DB6C9] dark:hover:text-[#4DB6C9]"
-          >
-            <Trash2 className="h-4 w-4" aria-hidden="true" />
-            Submit a removal request
-          </button>
         </section>
       </div>
     </main>
@@ -77,152 +75,147 @@ export function PrivacyPolicyPage({ onOpenTakedown }: { onOpenTakedown: () => vo
 export function TakedownPage() {
   const [targetUrl, setTargetUrl] = useState('');
   const [requesterEmail, setRequesterEmail] = useState('');
-  const [reason, setReason] = useState<'copyright' | 'privacy' | 'malware' | 'defamation' | 'other'>('privacy');
+  const [reason, setReason] = useState<'copyright' | 'privacy' | 'malware' | 'defamation' | 'other'>(
+    'copyright',
+  );
   const [details, setDetails] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [submittedId, setSubmittedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [receiptId, setReceiptId] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    setReceiptId(null);
     setSubmitting(true);
     try {
       const res = await fetch('/api/takedown', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'sarvagya',
+        },
         body: JSON.stringify({ targetUrl, requesterEmail, reason, details }),
       });
-      const data = (await res.json()) as { error?: string; request?: { id: string } };
+      const data = (await res.json()) as { request?: { id: string }; error?: string };
       if (!res.ok) {
-        setError(data.error || 'Could not submit request. Please check your entries.');
-        return;
+        setError(data.error || 'Could not submit takedown request.');
+      } else {
+        setSubmittedId(data.request?.id || 'recorded');
+        setTargetUrl('');
+        setRequesterEmail('');
+        setDetails('');
       }
-      setReceiptId(data.request?.id ?? 'submitted');
-      setTargetUrl('');
-      setRequesterEmail('');
-      setDetails('');
     } catch {
-      setError('Network error while submitting takedown request.');
+      setError('Network error while submitting request.');
     } finally {
       setSubmitting(false);
     }
-  };
+  }
 
   return (
-    <main className="mx-auto max-w-2xl px-6 py-12">
-      <h1 className="text-3xl font-bold tracking-tight text-slate-900 dark:text-[#E6EDF3]">
-        Removal & Takedown Request
+    <main className="mx-auto max-w-xl px-4 sm:px-6 py-12 sm:py-16 animate-fade-up">
+      <p className="text-[11px] uppercase tracking-[0.18em] text-[#9A7432] dark:text-[#C9A461] font-medium mb-3">
+        Safety & Legal
+      </p>
+      <h1 className="font-serif text-3xl sm:text-4xl font-normal tracking-[-0.02em] text-[#141416] dark:text-[#EDEDEF]">
+        Removal request
       </h1>
-      <p className="mt-2 max-w-[64ch] text-[15px] leading-relaxed text-slate-600 dark:text-slate-300">
-        Request removal of a URL or domain from the Sarvagya search index due to copyright, personal
-        privacy, malware, or legal grounds. Requests are reviewed inside the Admin Console.
+      <p className="mt-3 text-[15px] leading-relaxed text-[#5C5A55] dark:text-[#9E9DA3]">
+        Request exclusion of a URL or domain from Sarvagya results. For content hosted on the
+        external web, please also contact the original publisher directly.
       </p>
 
-      {receiptId && (
-        <div
-          role="status"
-          className="mt-6 flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200"
-        >
-          <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+      {submittedId ? (
+        <div className="mt-8 pt-6 border-t border-[#9A7432]/60 dark:border-[#C9A461]/50 space-y-3">
+          <p className="inline-flex items-center gap-2 font-serif text-[20px] text-[#141416] dark:text-[#EDEDEF]">
+            <Check className="w-5 h-5 text-[#9A7432] dark:text-[#C9A461]" />
+            Request received
+          </p>
+          <p className="text-[14.5px] text-[#5C5A55] dark:text-[#9E9DA3]">
+            Reference ID: <span className="font-mono">{submittedId}</span>. An operator will review
+            this URL in the moderation queue.
+          </p>
+          <button
+            type="button"
+            onClick={() => setSubmittedId(null)}
+            className="text-[13px] underline underline-offset-4 text-[#141416] dark:text-[#EDEDEF] cursor-pointer"
+          >
+            Submit another request
+          </button>
+        </div>
+      ) : (
+        <form onSubmit={handleSubmit} className="mt-8 space-y-5">
           <div>
-            <p className="font-semibold">Request recorded</p>
-            <p className="mt-0.5">
-              Reference ID: <span className="font-mono tabular-nums">{receiptId}</span>. Status is
-              pending operator review.
-            </p>
-          </div>
-        </div>
-      )}
-
-      {error && (
-        <div
-          role="alert"
-          className="mt-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200"
-        >
-          {error}
-        </div>
-      )}
-
-      <form
-        onSubmit={handleSubmit}
-        className="mt-8 space-y-5 rounded-xl border border-slate-200 bg-white p-6 dark:border-[#262D38] dark:bg-[#161B22]"
-      >
-        <div>
-          <label htmlFor="td-url" className="mb-1.5 block text-sm font-medium text-slate-800 dark:text-slate-200">
-            Target URL
-          </label>
-          <input
-            id="td-url"
-            type="url"
-            required
-            placeholder="https://example.org/page-to-remove"
-            value={targetUrl}
-            onChange={(e) => setTargetUrl(e.target.value)}
-            className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0F5C6E] focus:outline-none focus:ring-2 focus:ring-[#0F5C6E]/15 dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
-          />
-        </div>
-
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-          <div>
-            <label htmlFor="td-email" className="mb-1.5 block text-sm font-medium text-slate-800 dark:text-slate-200">
-              Contact email
+            <label className="block text-[12px] uppercase tracking-[0.1em] text-[#6A6760] dark:text-[#8E8D96] mb-1.5">
+              URL to remove
             </label>
             <input
-              id="td-email"
-              type="email"
+              type="url"
               required
-              placeholder="you@domain.org"
-              value={requesterEmail}
-              onChange={(e) => setRequesterEmail(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0F5C6E] focus:outline-none focus:ring-2 focus:ring-[#0F5C6E]/15 dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
+              value={targetUrl}
+              onChange={(e) => setTargetUrl(e.target.value)}
+              placeholder="https://example.org/page"
+              className="w-full px-3.5 py-2.5 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] focus:border-[#9A7432] dark:focus:border-[#C9A461] text-[14.5px] text-[#141416] dark:text-[#EDEDEF] focus:outline-none"
             />
           </div>
 
           <div>
-            <label htmlFor="td-reason" className="mb-1.5 block text-sm font-medium text-slate-800 dark:text-slate-200">
+            <label className="block text-[12px] uppercase tracking-[0.1em] text-[#6A6760] dark:text-[#8E8D96] mb-1.5">
+              Contact email
+            </label>
+            <input
+              type="email"
+              required
+              value={requesterEmail}
+              onChange={(e) => setRequesterEmail(e.target.value)}
+              placeholder="you@example.org"
+              className="w-full px-3.5 py-2.5 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] focus:border-[#9A7432] dark:focus:border-[#C9A461] text-[14.5px] text-[#141416] dark:text-[#EDEDEF] focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[12px] uppercase tracking-[0.1em] text-[#6A6760] dark:text-[#8E8D96] mb-1.5">
               Reason
             </label>
             <select
-              id="td-reason"
               value={reason}
               onChange={(e) => setReason(e.target.value as typeof reason)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0F5C6E] focus:outline-none focus:ring-2 focus:ring-[#0F5C6E]/15 dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
+              className="w-full px-3.5 py-2.5 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] focus:border-[#9A7432] dark:focus:border-[#C9A461] text-[14.5px] text-[#141416] dark:text-[#EDEDEF] focus:outline-none"
             >
-              <option value="privacy">Personal privacy</option>
-              <option value="copyright">Copyright infringement</option>
+              <option value="copyright">Copyright or ownership</option>
+              <option value="privacy">Personal data / privacy</option>
               <option value="malware">Malware or phishing</option>
               <option value="defamation">Legal / defamation</option>
               <option value="other">Other</option>
             </select>
           </div>
-        </div>
 
-        <div>
-          <label htmlFor="td-details" className="mb-1.5 block text-sm font-medium text-slate-800 dark:text-slate-200">
-            Supporting details
-          </label>
-          <textarea
-            id="td-details"
-            rows={4}
-            required
-            minLength={10}
-            placeholder="Describe ownership or why this URL should be removed from the index…"
-            value={details}
-            onChange={(e) => setDetails(e.target.value)}
-            className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0F5C6E] focus:outline-none focus:ring-2 focus:ring-[#0F5C6E]/15 dark:border-[#262D38] dark:bg-[#0D1117] dark:text-[#E6EDF3]"
-          />
-        </div>
+          <div>
+            <label className="block text-[12px] uppercase tracking-[0.1em] text-[#6A6760] dark:text-[#8E8D96] mb-1.5">
+              Details
+            </label>
+            <textarea
+              required
+              rows={4}
+              minLength={10}
+              value={details}
+              onChange={(e) => setDetails(e.target.value)}
+              placeholder="Explain why this URL should be excluded…"
+              className="w-full px-3.5 py-2.5 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] focus:border-[#9A7432] dark:focus:border-[#C9A461] text-[14.5px] text-[#141416] dark:text-[#EDEDEF] focus:outline-none"
+            />
+          </div>
 
-        <button
-          type="submit"
-          disabled={submitting}
-          className="rounded-lg bg-[#0F5C6E] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#0B4755] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] dark:bg-[#4DB6C9] dark:text-[#0D1117] dark:hover:bg-[#6BC4D4]"
-        >
-          {submitting ? 'Submitting…' : 'Submit removal request'}
-        </button>
-      </form>
+          {error && <p className="text-[13px] text-[#9A7432] dark:text-[#C9A461]">{error}</p>}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="px-6 py-2.5 bg-[#141416] dark:bg-[#EDEDEF] text-[#FAF9F6] dark:text-[#0A0A0B] text-[14px] font-medium hover:bg-[#9A7432] dark:hover:bg-[#C9A461] transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            {submitting ? 'Submitting…' : 'Submit request'}
+          </button>
+        </form>
+      )}
     </main>
   );
 }

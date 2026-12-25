@@ -1,202 +1,174 @@
 import { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Search, X } from 'lucide-react';
+import { ArrowRight, Clock, Mic, MicOff, X } from 'lucide-react';
+import { loadLocalHistory } from '../lib/history';
+import type { LocalHistoryEntry } from '../lib/types';
 
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
+interface SearchBarProps {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: (query: string) => void;
+  size?: 'hero' | 'compact';
+  placeholder?: string;
+  historyVersion?: number;
 }
-interface SpeechRecognitionResultLike {
-  0: SpeechRecognitionAlternativeLike;
-}
-interface SpeechRecognitionEventLike {
-  results: ArrayLike<SpeechRecognitionResultLike>;
-}
+
 interface SpeechRecognitionLike {
   lang: string;
   interimResults: boolean;
   maxAlternatives: number;
   start: () => void;
   stop: () => void;
-  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
   onerror: (() => void) | null;
   onend: (() => void) | null;
-}
-
-interface SearchBarProps {
-  value: string;
-  onChange: (value: string) => void;
-  onSubmit: (query: string) => void;
-  placeholder?: string;
-  size?: 'hero' | 'compact';
-  autoFocus?: boolean;
-  languageHint?: 'all' | 'en' | 'hi' | 'gu';
 }
 
 export function SearchBar({
   value,
   onChange,
   onSubmit,
-  placeholder = 'Search English, Hindi, or Gujarati web pages…',
   size = 'hero',
-  autoFocus = false,
-  languageHint = 'all',
+  placeholder = 'Ask anything, in any language…',
+  historyVersion = 0,
 }: SearchBarProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-
-  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [recentItems, setRecentItems] = useState<LocalHistoryEntry[]>([]);
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [listening, setListening] = useState(false);
-  const [voiceNote, setVoiceNote] = useState<string | null>(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
-  // Global "/" shortcut to focus search bar
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-      if (e.key === '/' && !inInput) {
-        e.preventDefault();
-        inputRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
-  }, []);
+    setRecentItems(loadLocalHistory());
+  }, [historyVersion, open]);
 
-  // Outside click closes dropdown
   useEffect(() => {
-    const handler = (e: MouseEvent) => {
+    function handleOutside(e: MouseEvent) {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
+        setActiveIndex(-1);
       }
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
+    }
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  // Debounced autocomplete fetch
-  useEffect(() => {
-    if (!open) return;
-    const trimmed = value.trim();
-    const timer = window.setTimeout(async () => {
-      try {
-        const res = await fetch(`/api/suggest?q=${encodeURIComponent(trimmed)}`);
-        if (!res.ok) return;
-        const data = (await res.json()) as { suggestions?: string[] };
-        setSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
-        setActiveIndex(-1);
-      } catch {
-        setSuggestions([]);
-      }
-    }, 120);
-    return () => window.clearTimeout(timer);
-  }, [value, open]);
+  // Only suggest from THIS user's local browser history — never other users' query logs
+  const trimmed = value.trim().toLowerCase();
+  const filtered = trimmed
+    ? recentItems.filter((item) => item.query.toLowerCase().includes(trimmed)).slice(0, 6)
+    : recentItems.slice(0, 6);
 
-  const handleVoiceToggle = () => {
-    setVoiceNote(null);
+  function triggerSearch(q: string) {
+    const clean = q.trim();
+    if (!clean) return;
+    setOpen(false);
+    setActiveIndex(-1);
+    onChange(clean);
+    onSubmit(clean);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'ArrowDown' && open && filtered.length > 0) {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % filtered.length);
+      return;
+    }
+    if (e.key === 'ArrowUp' && open && filtered.length > 0) {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev <= 0 ? filtered.length - 1 : prev - 1));
+      return;
+    }
+    if (e.key === 'Escape') {
+      setOpen(false);
+      setActiveIndex(-1);
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (open && activeIndex >= 0 && filtered[activeIndex]) {
+        triggerSearch(filtered[activeIndex].query);
+      } else {
+        triggerSearch(value);
+      }
+    }
+  }
+
+  function toggleVoice() {
+    setVoiceError(null);
     if (listening && recognitionRef.current) {
       recognitionRef.current.stop();
       setListening(false);
       return;
     }
 
-    const w = window as unknown as {
-      SpeechRecognition?: new () => SpeechRecognitionLike;
-      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
-    };
-    const SpeechCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    const SpeechCtor =
+      (window as unknown as Record<string, new () => SpeechRecognitionLike>).SpeechRecognition ||
+      (window as unknown as Record<string, new () => SpeechRecognitionLike>).webkitSpeechRecognition;
+
     if (!SpeechCtor) {
-      setVoiceNote('Voice search is not supported in this browser.');
+      setVoiceError('Voice input is not supported in this browser.');
       return;
     }
 
-    const rec = new SpeechCtor();
-    rec.lang = languageHint === 'hi' ? 'hi-IN' : languageHint === 'gu' ? 'gu-IN' : 'en-IN';
-    rec.interimResults = false;
-    rec.maxAlternatives = 1;
-    rec.onresult = (event) => {
-      const transcript = event.results[0]?.[0]?.transcript?.trim();
-      if (transcript) {
-        onChange(transcript);
-        setOpen(false);
-        onSubmit(transcript);
-      }
-    };
-    rec.onerror = () => {
-      setVoiceNote('Could not capture audio. Check microphone permissions.');
+    try {
+      const rec = new SpeechCtor();
+      rec.lang = navigator.language || 'en-US';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      rec.onresult = (event) => {
+        const transcript = event.results?.[0]?.[0]?.transcript?.trim();
+        if (transcript) {
+          onChange(transcript);
+          triggerSearch(transcript);
+        }
+      };
+      rec.onerror = () => {
+        setVoiceError('Microphone access was unavailable.');
+        setListening(false);
+      };
+      rec.onend = () => setListening(false);
+      recognitionRef.current = rec;
+      setListening(true);
+      rec.start();
+    } catch {
+      setVoiceError('Could not start voice input.');
       setListening(false);
-    };
-    rec.onend = () => {
-      setListening(false);
-    };
-    recognitionRef.current = rec;
-    setListening(true);
-    rec.start();
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (!open) {
-        setOpen(true);
-        return;
-      }
-      setActiveIndex((prev) => (prev < suggestions.length - 1 ? prev + 1 : 0));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setActiveIndex((prev) => (prev > 0 ? prev - 1 : suggestions.length - 1));
-    } else if (e.key === 'Escape') {
-      setOpen(false);
-      setActiveIndex(-1);
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      const picked = activeIndex >= 0 ? suggestions[activeIndex] : value;
-      onChange(picked);
-      setOpen(false);
-      onSubmit(picked);
     }
-  };
+  }
 
   const isHero = size === 'hero';
 
   return (
     <div ref={containerRef} className="relative w-full">
       <form
-        role="search"
         onSubmit={(e) => {
           e.preventDefault();
-          setOpen(false);
-          onSubmit(value);
+          triggerSearch(value);
         }}
-        className={`flex w-full items-center gap-2 rounded-xl border border-slate-200 bg-white transition-colors focus-within:border-[#0F5C6E] focus-within:ring-2 focus-within:ring-[#0F5C6E]/15 dark:border-[#262D38] dark:bg-[#161B22] dark:focus-within:border-[#4DB6C9] dark:focus-within:ring-[#4DB6C9]/20 ${
-          isHero ? 'px-4 py-3 shadow-sm' : 'px-3 py-2'
+        role="search"
+        className={`flex items-center gap-2 bg-white dark:bg-[#111113] border border-[#DFDBD2] dark:border-[#26262B] focus-within:border-[#9A7432] dark:focus-within:border-[#C9A461] transition-colors ${
+          isHero ? 'px-5 py-3.5 rounded-full shadow-[0_2px_20px_rgba(20,20,22,0.04)] dark:shadow-none' : 'px-4 py-2 rounded-full'
         }`}
       >
-        <Search
-          className={`shrink-0 text-slate-400 dark:text-slate-500 ${isHero ? 'h-5 w-5' : 'h-4 w-4'}`}
-          aria-hidden="true"
-        />
         <input
-          ref={inputRef}
           type="text"
           value={value}
-          autoFocus={autoFocus}
-          onClick={() => setOpen(true)}
           onChange={(e) => {
             onChange(e.target.value);
-            setOpen(true);
-            setVoiceNote(null);
+            setActiveIndex(-1);
+          }}
+          onClick={() => {
+            if (filtered.length > 0) setOpen(true);
           }}
           onKeyDown={handleKeyDown}
-          aria-label="Search query"
-          aria-expanded={open && suggestions.length > 0}
-          aria-autocomplete="list"
           placeholder={placeholder}
-          className={`min-w-0 flex-1 bg-transparent text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-[#E6EDF3] dark:placeholder:text-slate-500 ${
-            isHero ? 'text-base' : 'text-sm'
+          aria-label="Search Sarvagya"
+          autoComplete="off"
+          spellCheck="false"
+          className={`flex-1 min-w-0 bg-transparent text-[#141416] dark:text-[#EDEDEF] placeholder:text-[#8E8A82] dark:placeholder:text-[#6E6D75] focus:outline-none ${
+            isHero ? 'text-[16px] sm:text-[17px]' : 'text-[15px]'
           }`}
         />
 
@@ -205,68 +177,70 @@ export function SearchBar({
             type="button"
             onClick={() => {
               onChange('');
-              inputRef.current?.focus();
+              setActiveIndex(-1);
             }}
-            aria-label="Clear search"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            aria-label="Clear query"
+            className="p-1.5 rounded-full text-[#7A766E] dark:text-[#8E8D96] hover:text-[#141416] dark:hover:text-[#EDEDEF] transition-colors cursor-pointer"
           >
-            <X className="h-4 w-4" aria-hidden="true" />
+            <X className="w-4 h-4" strokeWidth={1.75} />
           </button>
         )}
 
         <button
           type="button"
-          onClick={handleVoiceToggle}
-          aria-label={listening ? 'Stop voice search' : 'Start voice search'}
-          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] ${
+          onClick={toggleVoice}
+          aria-label={listening ? 'Stop voice search' : 'Voice search'}
+          title={listening ? 'Listening… click to stop' : 'Voice search'}
+          className={`p-2 rounded-full transition-colors cursor-pointer ${
             listening
-              ? 'bg-red-50 text-red-600 dark:bg-red-950/60 dark:text-red-400'
-              : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+              ? 'text-[#9A7432] dark:text-[#C9A461] bg-[#9A7432]/10 dark:bg-[#C9A461]/15'
+              : 'text-[#6A6760] dark:text-[#9E9DA3] hover:text-[#141416] dark:hover:text-[#EDEDEF]'
           }`}
         >
-          {listening ? <MicOff className="h-4 w-4" aria-hidden="true" /> : <Mic className="h-4 w-4" aria-hidden="true" />}
+          {listening ? (
+            <MicOff className="w-4 h-4" strokeWidth={1.75} />
+          ) : (
+            <Mic className="w-4 h-4" strokeWidth={1.75} />
+          )}
         </button>
 
         <button
           type="submit"
-          className={`shrink-0 whitespace-nowrap rounded-lg bg-[#0F5C6E] font-medium text-white transition-colors hover:bg-[#0B4755] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] focus-visible:ring-offset-2 dark:bg-[#4DB6C9] dark:text-[#0D1117] dark:hover:bg-[#6BC4D4] dark:focus-visible:ring-offset-[#161B22] ${
-            isHero ? 'px-5 py-2 text-sm' : 'px-4 py-1.5 text-xs'
+          aria-label="Submit search"
+          className={`inline-flex items-center justify-center rounded-full bg-[#141416] dark:bg-[#EDEDEF] text-[#FAF9F6] dark:text-[#0A0A0B] hover:bg-[#9A7432] dark:hover:bg-[#C9A461] transition-colors cursor-pointer shrink-0 ${
+            isHero ? 'w-10 h-10' : 'w-8 h-8'
           }`}
         >
-          Search
+          <ArrowRight className={isHero ? 'w-4 h-4' : 'w-3.5 h-3.5'} strokeWidth={1.9} />
         </button>
       </form>
 
-      {voiceNote && (
-        <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-400">
-          {voiceNote}
-        </p>
+      {voiceError && (
+        <p className="mt-2 text-[12px] text-[#9A7432] dark:text-[#C9A461] px-4">{voiceError}</p>
       )}
 
-      {open && suggestions.length > 0 && (
+      {open && filtered.length > 0 && (
         <ul
           role="listbox"
-          aria-label="Search suggestions"
-          className="absolute left-0 right-0 z-30 mt-2 overflow-hidden rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg dark:border-[#262D38] dark:bg-[#161B22]"
+          aria-label="Recent searches from this browser"
+          className="absolute left-0 right-0 mt-2 z-40 bg-white dark:bg-[#111113] border border-[#E5E2DC] dark:border-[#242428] rounded-2xl py-2 shadow-[0_14px_40px_rgba(20,20,22,0.08)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.6)]"
         >
-          {suggestions.map((item, idx) => (
-            <li key={item} role="option" aria-selected={idx === activeIndex}>
+          <li className="px-4 py-1 text-[11px] uppercase tracking-[0.14em] text-[#8E8A82] dark:text-[#6E6D75]">
+            Recent on this device
+          </li>
+          {filtered.map((item, idx) => (
+            <li key={item.id} role="option" aria-selected={idx === activeIndex}>
               <button
                 type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  onChange(item);
-                  setOpen(false);
-                  onSubmit(item);
-                }}
-                className={`flex w-full items-center gap-3 px-4 py-2 text-left text-sm transition-colors ${
+                onClick={() => triggerSearch(item.query)}
+                className={`w-full text-left px-4 py-2.5 flex items-center gap-3 text-[14px] transition-colors cursor-pointer ${
                   idx === activeIndex
-                    ? 'bg-slate-100 text-[#0F5C6E] dark:bg-slate-800 dark:text-[#4DB6C9]'
-                    : 'text-slate-700 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800/70'
+                    ? 'bg-[#F3F1EC] dark:bg-[#1A1A1E] text-[#141416] dark:text-[#EDEDEF]'
+                    : 'text-[#3D3B37] dark:text-[#D5D4DA] hover:bg-[#F7F5F0] dark:hover:bg-[#17171A]'
                 }`}
               >
-                <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-                <span className="truncate">{item}</span>
+                <Clock className="w-3.5 h-3.5 shrink-0 text-[#8E8A82] dark:text-[#6E6D75]" strokeWidth={1.6} />
+                <span className="truncate flex-1">{item.query}</span>
               </button>
             </li>
           ))}

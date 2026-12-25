@@ -1,696 +1,728 @@
-import { useCallback, useEffect, useState } from 'react';
-import {
-  Calculator,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
-  Moon,
-  Ruler,
-  ShieldCheck,
-  Sun,
-} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Clock, Moon, RotateCcw, Sun, User } from 'lucide-react';
 import { AccountModal } from './components/AccountModal';
 import { AdminConsole } from './components/AdminConsole';
-import { SarvagyaMark } from './components/BrandMark';
+import { AiOverview } from './components/AiOverview';
+import {
+  LogoConceptsPage,
+  SarvagyaWordmark,
+  type LogoConceptId,
+} from './components/LogoConcepts';
 import { ImagesGrid, NewsList, VideosGrid } from './components/MediaViews';
-import { ResultCard } from './components/ResultCard';
+import { ResultCard, ResultsSkeleton } from './components/ResultCard';
 import { SearchBar } from './components/SearchBar';
-import { PrivacyPolicyPage, TakedownPage } from './components/StaticPages';
+import { PrivacyPage, TakedownPage } from './components/StaticPages';
+import { HistoryPage } from './components/HistoryPage';
+import { addLocalHistory, loadLocalHistory } from './lib/history';
 import type {
   DateFilter,
-  FileType,
-  LanguageCode,
-  SearchResponse,
+  LocalHistoryEntry,
+  SearchMetaPayload,
   SearchTab,
   UserProfile,
 } from './lib/types';
 
-type AppRoute = 'home' | 'results' | 'privacy' | 'takedown' | 'admin';
+type AppView = 'home' | 'search' | 'history' | 'logos' | 'privacy' | 'takedown' | 'admin';
 
-const SAMPLE_QUERIES = [
-  { label: 'opensearch alias', lang: 'en' as const },
-  { label: 'rani ki vav gujarat', lang: 'en' as const },
-  { label: 'સૌર ઊર્જા', lang: 'gu' as const },
-  { label: 'खोज इंजन', lang: 'hi' as const },
-  { label: '10 km to miles', lang: 'en' as const },
-  { label: 'filetype:pdf pagerank', lang: 'en' as const },
+const TABS: Array<{ id: SearchTab; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'images', label: 'Images' },
+  { id: 'videos', label: 'Videos' },
+  { id: 'news', label: 'News' },
 ];
 
+const LOGO_STORAGE_KEY = 'sarvagya_logo_preview';
+
+function getInitialTheme(): 'dark' | 'light' {
+  return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+}
+
+function getInitialLogoConcept(): LogoConceptId {
+  try {
+    const saved = window.localStorage.getItem(LOGO_STORAGE_KEY);
+    if (saved === 'folio' || saved === 'shirorekha' || saved === 'axis') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'folio';
+}
+
+function parseRouteFromUrl(): { view: AppView; q: string; tab: SearchTab; date: DateFilter } {
+  const params = new URLSearchParams(window.location.search);
+  const viewParam = params.get('view');
+  const q = params.get('q')?.trim() || '';
+  const tabParam = params.get('tab');
+  const tab: SearchTab =
+    tabParam === 'images' || tabParam === 'videos' || tabParam === 'news' ? tabParam : 'all';
+  const dateParam = params.get('date');
+  const date: DateFilter =
+    dateParam === 'day' || dateParam === 'week' || dateParam === 'month' || dateParam === 'year'
+      ? dateParam
+      : 'any';
+
+  if (viewParam === 'history') return { view: 'history', q, tab, date };
+  if (viewParam === 'logos') return { view: 'logos', q, tab, date };
+  if (viewParam === 'privacy') return { view: 'privacy', q, tab, date };
+  if (viewParam === 'takedown') return { view: 'takedown', q, tab, date };
+  if (viewParam === 'admin') return { view: 'admin', q, tab, date };
+  if (q) return { view: 'search', q, tab, date };
+  return { view: 'home', q: '', tab: 'all', date: 'any' };
+}
+
 export default function App() {
-  const [dark, setDark] = useState<boolean>(() => {
-    try {
-      const saved = window.localStorage.getItem('sarvagya_theme');
-      if (saved === 'dark') return true;
-      if (saved === 'light') return false;
-    } catch {
-      // ignore storage restrictions
-    }
-    return false;
-  });
+  const initial = parseRouteFromUrl();
+  const [view, setView] = useState<AppView>(initial.view);
+  const [queryInput, setQueryInput] = useState(initial.q);
+  const [activeQuery, setActiveQuery] = useState(initial.q);
+  const [tab, setTab] = useState<SearchTab>(initial.tab);
+  const [dateFilter, setDateFilter] = useState<DateFilter>(initial.date);
 
-  useEffect(() => {
-    const root = document.documentElement;
-    if (dark) root.classList.add('dark');
-    else root.classList.remove('dark');
-    try {
-      window.localStorage.setItem('sarvagya_theme', dark ? 'dark' : 'light');
-    } catch {
-      // ignore storage restrictions
-    }
-  }, [dark]);
+  const [theme, setTheme] = useState<'dark' | 'light'>(getInitialTheme);
+  const [logoConcept, setLogoConcept] = useState<LogoConceptId>(getInitialLogoConcept);
 
-  // Auth token kept strictly in React memory (never persisted in localStorage)
-  const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
 
-  const [route, setRoute] = useState<AppRoute>('home');
-  const [queryInput, setQueryInput] = useState('');
-  const [activeQuery, setActiveQuery] = useState('');
-  const [tab, setTab] = useState<SearchTab>('all');
-  const [lang, setLang] = useState<LanguageCode | 'all'>('all');
-  const [dateFilter, setDateFilter] = useState<DateFilter>('any');
-  const [filetype, setFiletype] = useState<FileType | 'all'>('all');
-  const [safeSearch, setSafeSearch] = useState(true);
-  const [explainAll, setExplainAll] = useState(false);
-  const [page, setPage] = useState(1);
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const [recentHome, setRecentHome] = useState<LocalHistoryEntry[]>(() => loadLocalHistory().slice(0, 5));
 
-  const [response, setResponse] = useState<SearchResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Search streaming state
+  const [meta, setMeta] = useState<SearchMetaPayload | null>(null);
+  const [loadingMeta, setLoadingMeta] = useState(false);
+  const [aiAnswer, setAiAnswer] = useState('');
+  const [aiStreaming, setAiStreaming] = useState(false);
+  const [aiError, setAiError] = useState<string | undefined>(undefined);
+  const [streamError, setStreamError] = useState<string | undefined>(undefined);
+  const [followUps, setFollowUps] = useState<string[]>([]);
+  const [citationsSummary, setCitationsSummary] = useState<{
+    validIndices: number[];
+    invalidIndices: number[];
+    citationCount: number;
+  } | null>(null);
+  const [highlightedSource, setHighlightedSource] = useState<number | null>(null);
 
-  const executeSearch = useCallback(
-    async (opts: {
-      q: string;
-      tab?: SearchTab;
-      lang?: LanguageCode | 'all';
-      date?: DateFilter;
-      filetype?: FileType | 'all';
-      safe?: boolean;
-      explain?: boolean;
-      page?: number;
-    }) => {
-      const nextTab = opts.tab ?? tab;
-      const nextLang = opts.lang ?? lang;
-      const nextDate = opts.date ?? dateFilter;
-      const nextFt = opts.filetype ?? filetype;
-      const nextSafe = opts.safe ?? safeSearch;
-      const nextExplain = opts.explain ?? explainAll;
-      const nextPage = opts.page ?? 1;
+  const eventSourceRef = useRef<EventSource | null>(null);
 
-      setQueryInput(opts.q);
-      setActiveQuery(opts.q);
-      setTab(nextTab);
-      setLang(nextLang);
-      setDateFilter(nextDate);
-      setFiletype(nextFt);
-      setSafeSearch(nextSafe);
-      setExplainAll(nextExplain);
-      setPage(nextPage);
-      setRoute('results');
-      setLoading(true);
-      setError(null);
-
-      try {
-        const params = new URLSearchParams({
-          q: opts.q,
-          tab: nextTab,
-          lang: nextLang,
-          date: nextDate,
-          filetype: nextFt,
-          safe: nextSafe ? '1' : '0',
-          explain: nextExplain ? '1' : '0',
-          page: String(nextPage),
-        });
-        const headers: Record<string, string> = {};
-        if (authToken) headers.Authorization = `Bearer ${authToken}`;
-        const res = await fetch(`/api/search?${params.toString()}`, { headers });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(body.error || 'Search request failed');
-        }
-        const data = (await res.json()) as SearchResponse;
-        setResponse(data);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to reach Sarvagya search API.');
-        setResponse(null);
-      } finally {
-        setLoading(false);
-      }
-    },
-    [authToken, dateFilter, explainAll, filetype, lang, safeSearch, tab],
-  );
-
-  const fetchExplainInPlace = useCallback(async () => {
-    setExplainAll(true);
-    try {
-      const params = new URLSearchParams({
-        q: activeQuery,
-        tab,
-        lang,
-        date: dateFilter,
-        filetype,
-        safe: safeSearch ? '1' : '0',
-        explain: '1',
-        page: String(page),
-      });
-      const headers: Record<string, string> = {};
-      if (authToken) headers.Authorization = `Bearer ${authToken}`;
-      const res = await fetch(`/api/search?${params.toString()}`, { headers });
-      if (!res.ok) return;
-      const data = (await res.json()) as SearchResponse;
-      setResponse(data);
-    } catch {
-      // keep existing results visible
-    }
-  }, [activeQuery, authToken, dateFilter, filetype, lang, page, safeSearch, tab]);
-
-  // Allow deep-linking via URL query params (?q=...&tab=...)
+  // Follow system theme changes when user has not explicitly pinned a manual override
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const initialQ = params.get('q');
-    const initialView = params.get('view');
-    if (initialView === 'admin' || initialView === 'privacy' || initialView === 'takedown') {
-      setRoute(initialView);
-    } else if (initialQ) {
-      const t = params.get('tab');
-      const nextTab: SearchTab = t && ['all', 'images', 'videos', 'news'].includes(t) ? (t as SearchTab) : 'all';
-      executeSearch({ q: initialQ, tab: nextTab });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => {
+      try {
+        const pinned = window.localStorage.getItem('sarvagya_theme');
+        if (pinned === 'light' || pinned === 'dark') return;
+      } catch {
+        // ignore
+      }
+      const next = e.matches ? 'dark' : 'light';
+      document.documentElement.classList.toggle('dark', e.matches);
+      setTheme(next);
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  const handleAuthChange = (nextToken: string | null, nextUser: UserProfile | null) => {
-    setAuthToken(nextToken);
-    setUser(nextUser);
-  };
+  // Restore cookie-backed user session on load
+  useEffect(() => {
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : { user: null }))
+      .then((d: { user?: UserProfile | null }) => setUser(d.user ?? null))
+      .catch(() => setUser(null));
+  }, []);
 
-  const resetToHome = () => {
-    setRoute('home');
-    setQueryInput('');
-    setActiveQuery('');
-    setResponse(null);
-    setError(null);
-  };
+  useEffect(() => {
+    setRecentHome(loadLocalHistory().slice(0, 5));
+  }, [historyVersion]);
+
+  const stopStream = useCallback(() => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopStream(), [stopStream]);
+
+  const pushUrl = useCallback(
+    (nextView: AppView, q = '', nextTab: SearchTab = 'all', nextDate: DateFilter = 'any') => {
+      const params = new URLSearchParams();
+      if (nextView === 'search' && q) {
+        params.set('q', q);
+        if (nextTab !== 'all') params.set('tab', nextTab);
+        if (nextDate !== 'any') params.set('date', nextDate);
+      } else if (nextView !== 'home') {
+        params.set('view', nextView);
+      }
+      const qs = params.toString();
+      const target = qs ? `?${qs}` : window.location.pathname;
+      window.history.pushState({}, '', target);
+    },
+    [],
+  );
+
+  const runSearch = useCallback(
+    (rawQ: string, nextTab: SearchTab = tab, nextDate: DateFilter = dateFilter, retry = false) => {
+      const clean = rawQ.trim();
+      if (!clean) return;
+
+      stopStream();
+      setView('search');
+      setQueryInput(clean);
+      setActiveQuery(clean);
+      setTab(nextTab);
+      setDateFilter(nextDate);
+      setMeta(null);
+      setLoadingMeta(true);
+      setAiAnswer('');
+      setAiStreaming(nextTab === 'all');
+      setAiError(undefined);
+      setStreamError(undefined);
+      setFollowUps([]);
+      setCitationsSummary(null);
+      setHighlightedSource(null);
+
+      if (!retry) {
+        addLocalHistory(clean, nextTab);
+        setHistoryVersion((v) => v + 1);
+        pushUrl('search', clean, nextTab, nextDate);
+      }
+
+      const url = `/api/search/stream?q=${encodeURIComponent(clean)}&tab=${encodeURIComponent(
+        nextTab,
+      )}&date=${encodeURIComponent(nextDate)}${retry ? '&retry=1' : ''}`;
+
+      const es = new EventSource(url);
+      eventSourceRef.current = es;
+
+      es.addEventListener('meta', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as SearchMetaPayload;
+          setMeta(payload);
+          setLoadingMeta(false);
+        } catch {
+          setLoadingMeta(false);
+        }
+      });
+
+      es.addEventListener('delta', (evt) => {
+        try {
+          const chunk = JSON.parse((evt as MessageEvent).data) as string;
+          setAiAnswer((prev) => prev + chunk);
+        } catch {
+          // ignore malformed delta
+        }
+      });
+
+      es.addEventListener('ai_error', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as { message?: string };
+          setAiError(payload.message || 'AI Overview could not complete.');
+          setAiStreaming(false);
+        } catch {
+          setAiStreaming(false);
+        }
+      });
+
+      es.addEventListener('error', (evt) => {
+        // Distinguish explicit SSE error event with JSON payload vs connection closed
+        const msgEvent = evt as MessageEvent;
+        if (msgEvent && typeof msgEvent.data === 'string' && msgEvent.data) {
+          try {
+            const payload = JSON.parse(msgEvent.data) as { message?: string };
+            setStreamError(payload.message || 'Search failed.');
+          } catch {
+            setStreamError('Connection interrupted while searching.');
+          }
+        }
+        setLoadingMeta(false);
+        setAiStreaming(false);
+        es.close();
+        if (eventSourceRef.current === es) eventSourceRef.current = null;
+      });
+
+      es.addEventListener('done', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as {
+            followUps?: string[];
+            citationsValid?: { validIndices: number[]; invalidIndices: number[]; citationCount: number };
+            answer?: string;
+          };
+          if (typeof payload.answer === 'string' && payload.answer.length > 0) {
+            setAiAnswer(payload.answer);
+          }
+          setFollowUps(payload.followUps ?? []);
+          setCitationsSummary(payload.citationsValid ?? null);
+        } catch {
+          // ignore
+        }
+        setLoadingMeta(false);
+        setAiStreaming(false);
+        es.close();
+        if (eventSourceRef.current === es) eventSourceRef.current = null;
+      });
+    },
+    [dateFilter, pushUrl, stopStream, tab],
+  );
+
+  // Trigger initial search if URL had ?q=...
+  const initialSearchTriggered = useRef(false);
+  useEffect(() => {
+    if (initialSearchTriggered.current) return;
+    initialSearchTriggered.current = true;
+    if (initial.view === 'search' && initial.q) {
+      runSearch(initial.q, initial.tab, initial.date, false);
+    }
+  }, [initial.date, initial.q, initial.tab, initial.view, runSearch]);
+
+  // Browser back/forward
+  useEffect(() => {
+    function onPopState() {
+      const next = parseRouteFromUrl();
+      if (next.view === 'search' && next.q) {
+        runSearch(next.q, next.tab, next.date, false);
+      } else {
+        stopStream();
+        setView(next.view);
+        setQueryInput(next.q);
+      }
+    }
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [runSearch, stopStream]);
+
+  function navigateTo(nextView: AppView) {
+    stopStream();
+    setView(nextView);
+    if (nextView === 'home') {
+      setQueryInput('');
+      setActiveQuery('');
+    }
+    pushUrl(nextView);
+    window.scrollTo({ top: 0 });
+  }
+
+  function toggleTheme() {
+    const next: 'dark' | 'light' = theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.classList.toggle('dark', next === 'dark');
+    try {
+      window.localStorage.setItem('sarvagya_theme', next);
+    } catch {
+      // ignore
+    }
+    setTheme(next);
+  }
+
+  function handlePreviewLogo(id: LogoConceptId) {
+    setLogoConcept(id);
+    try {
+      window.localStorage.setItem(LOGO_STORAGE_KEY, id);
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleCitationClick(index: number) {
+    const el = document.getElementById(`source-${index}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedSource(index);
+      window.setTimeout(() => {
+        setHighlightedSource((prev) => (prev === index ? null : prev));
+      }, 2200);
+    }
+  }
+
+  const isSearchView = view === 'search';
+  const showRewrites =
+    meta &&
+    meta.rewrittenQueries.length > 1 &&
+    meta.rewrittenQueries.some((rq) => rq.toLowerCase() !== meta.query.toLowerCase());
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F7F8FA] text-slate-900 transition-colors dark:bg-[#0D1117] dark:text-[#E6EDF3]">
-      {/* Strict 3-zone Top Bar Contract */}
-      <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-[#F7F8FA]/95 backdrop-blur-sm dark:border-[#262D38] dark:bg-[#0D1117]/95">
-        <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-4 px-5 py-3.5 sm:gap-8 sm:px-6">
-          {/* Zone 1: Single-line brand wordmark */}
-          <button
-            type="button"
-            onClick={resetToHome}
-            className="flex shrink-0 items-center gap-2 whitespace-nowrap text-lg font-bold tracking-tight text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] dark:text-[#E6EDF3]"
-          >
-            <SarvagyaMark className="h-6 w-6 text-[#0F5C6E] dark:text-[#4DB6C9]" />
-            <span>Sarvagya</span>
-          </button>
+    <div className="min-h-screen flex flex-col bg-[#FAF9F6] text-[#141416] dark:bg-[#0A0A0B] dark:text-[#EDEDEF] transition-colors">
+      {/* Crisp 3-zone top bar */}
+      <header className="sticky top-0 z-30 border-b border-[#E5E2DC]/80 dark:border-[#1E1E22] bg-[#FAF9F6]/95 dark:bg-[#0A0A0B]/95 backdrop-blur-sm">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          {view === 'home' ? (
+            <div className="shrink-0" aria-hidden="true" />
+          ) : (
+            <button
+              type="button"
+              onClick={() => navigateTo('home')}
+              className="shrink-0 cursor-pointer focus:outline-none"
+              aria-label="Sarvagya home"
+            >
+              <SarvagyaWordmark concept={logoConcept} size="sm" />
+            </button>
+          )}
 
-          {/* Zone 2: 4 single-line nav links */}
-          <nav aria-label="Primary navigation" className="hidden items-center gap-6 text-sm font-medium text-slate-600 md:flex dark:text-slate-400">
-            <button
-              type="button"
-              onClick={resetToHome}
-              className={`whitespace-nowrap shrink-0 underline-offset-4 hover:text-slate-900 hover:underline dark:hover:text-[#E6EDF3] ${
-                route === 'home' || route === 'results' ? 'text-[#0F5C6E] dark:text-[#4DB6C9]' : ''
-              }`}
-            >
-              Search
-            </button>
-            <button
-              type="button"
-              onClick={() => setRoute('privacy')}
-              className={`whitespace-nowrap shrink-0 underline-offset-4 hover:text-slate-900 hover:underline dark:hover:text-[#E6EDF3] ${
-                route === 'privacy' ? 'text-[#0F5C6E] dark:text-[#4DB6C9]' : ''
-              }`}
-            >
-              Privacy
-            </button>
-            <button
-              type="button"
-              onClick={() => setRoute('takedown')}
-              className={`whitespace-nowrap shrink-0 underline-offset-4 hover:text-slate-900 hover:underline dark:hover:text-[#E6EDF3] ${
-                route === 'takedown' ? 'text-[#0F5C6E] dark:text-[#4DB6C9]' : ''
-              }`}
-            >
-              Takedown
-            </button>
-            <button
-              type="button"
-              onClick={() => setRoute('admin')}
-              className={`whitespace-nowrap shrink-0 underline-offset-4 hover:text-slate-900 hover:underline dark:hover:text-[#E6EDF3] ${
-                route === 'admin' ? 'text-[#0F5C6E] dark:text-[#4DB6C9]' : ''
-              }`}
-            >
-              Admin
-            </button>
-          </nav>
+          {isSearchView && (
+            <div className="hidden md:block flex-1 max-w-xl mx-4">
+              <SearchBar
+                size="compact"
+                value={queryInput}
+                onChange={setQueryInput}
+                onSubmit={(q) => runSearch(q, tab, dateFilter)}
+                historyVersion={historyVersion}
+              />
+            </div>
+          )}
 
-          {/* Zone 3: 1 primary action */}
-          <div className="flex shrink-0 items-center">
+          <nav className="flex items-center gap-4 sm:gap-5 shrink-0 text-[13px] text-[#5C5A55] dark:text-[#9E9DA3]">
+            <button
+              type="button"
+              onClick={() => navigateTo('history')}
+              className={`hover:text-[#141416] dark:hover:text-[#EDEDEF] transition-colors cursor-pointer whitespace-nowrap ${
+                view === 'history' ? 'text-[#9A7432] dark:text-[#C9A461] font-medium' : ''
+              }`}
+            >
+              History
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTo('logos')}
+              className={`hidden sm:inline hover:text-[#141416] dark:hover:text-[#EDEDEF] transition-colors cursor-pointer whitespace-nowrap ${
+                view === 'logos' ? 'text-[#9A7432] dark:text-[#C9A461] font-medium' : ''
+              }`}
+            >
+              Logos
+            </button>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="p-1.5 text-[#5C5A55] dark:text-[#9E9DA3] hover:text-[#141416] dark:hover:text-[#EDEDEF] transition-colors cursor-pointer"
+            >
+              {theme === 'dark' ? (
+                <Sun className="w-4 h-4" strokeWidth={1.65} />
+              ) : (
+                <Moon className="w-4 h-4" strokeWidth={1.65} />
+              )}
+            </button>
             <button
               type="button"
               onClick={() => setAccountOpen(true)}
-              className="whitespace-nowrap shrink-0 rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-xs font-medium text-slate-800 transition-colors hover:border-[#0F5C6E] hover:text-[#0F5C6E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-200 dark:hover:border-[#4DB6C9] dark:hover:text-[#4DB6C9]"
+              aria-label={user ? `Account (${user.name})` : 'Sign in'}
+              title={user ? user.name : 'Optional sign in'}
+              className="inline-flex items-center gap-1.5 p-1.5 text-[#5C5A55] dark:text-[#9E9DA3] hover:text-[#141416] dark:hover:text-[#EDEDEF] transition-colors cursor-pointer"
             >
-              {user ? user.name.split(' ')[0] : 'Sign in'}
+              <User className="w-4 h-4" strokeWidth={1.65} />
+              {user && <span className="hidden lg:inline text-[12.5px]">{user.name.split(' ')[0]}</span>}
             </button>
-          </div>
+          </nav>
         </div>
+
+        {isSearchView && (
+          <div className="md:hidden px-4 pb-3">
+            <SearchBar
+              size="compact"
+              value={queryInput}
+              onChange={setQueryInput}
+              onSubmit={(q) => runSearch(q, tab, dateFilter)}
+              historyVersion={historyVersion}
+            />
+          </div>
+        )}
       </header>
 
-      {/* Main Views */}
+      {/* Main Content */}
       <div className="flex-1">
-        {route === 'home' && (
-          <main className="mx-auto flex min-h-[calc(100vh-140px)] max-w-3xl flex-col items-center justify-center px-5 py-16">
-            <div className="mb-8 flex flex-col items-center text-center">
-              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200 bg-white text-[#0F5C6E] shadow-xs dark:border-[#262D38] dark:bg-[#161B22] dark:text-[#4DB6C9]">
-                <SarvagyaMark className="h-8 w-8" />
-              </div>
-              <h1 className="text-balance text-4xl font-bold tracking-tight text-slate-900 sm:text-5xl dark:text-[#E6EDF3]">
-                Sarvagya
-              </h1>
-              <p className="mt-3 max-w-xl text-base text-slate-600 dark:text-slate-400">
-                Fast, transparent web search across English, Hindi, and Gujarati — with open
-                ranking scores and no tracking.
+        {view === 'home' && (
+          <main className="mx-auto max-w-2xl px-4 sm:px-6 pt-20 sm:pt-28 pb-20 flex flex-col items-center animate-fade-up">
+            <div className="mb-10 text-center">
+              <SarvagyaWordmark concept={logoConcept} size="xl" />
+              <p className="mt-4 text-[14.5px] text-[#6A6760] dark:text-[#8E8D96] tracking-[0.01em]">
+                Quiet, cited web search for every script and voice.
               </p>
             </div>
 
-            {/* Interactive language scope selector */}
-            <div
-              role="group"
-              aria-label="Preferred search language"
-              className="mb-4 inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-[#161B22]"
-            >
-              {([
-                ['all', 'All'],
-                ['en', 'English'],
-                ['hi', 'हिन्दी'],
-                ['gu', 'ગુજરાતી'],
-              ] as Array<[LanguageCode | 'all', string]>).map(([code, label]) => (
-                <button
-                  key={code}
-                  type="button"
-                  onClick={() => setLang(code)}
-                  className={`whitespace-nowrap rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                    lang === code
-                      ? 'bg-white text-slate-900 shadow-xs dark:bg-[#262D38] dark:text-[#E6EDF3]'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-[#E6EDF3]'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <SearchBar
-              value={queryInput}
-              onChange={setQueryInput}
-              onSubmit={(q) => executeSearch({ q, page: 1 })}
-              autoFocus
-              languageHint={lang}
-            />
-
-            {/* Quick sample queries */}
-            <div className="mt-7 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Try:</span>
-              {SAMPLE_QUERIES.map((sq) => (
-                <button
-                  key={sq.label}
-                  type="button"
-                  onClick={() => executeSearch({ q: sq.label, lang: 'all', tab: 'all', page: 1 })}
-                  className="font-medium text-slate-700 underline-offset-4 transition-colors hover:text-[#0F5C6E] hover:underline dark:text-slate-300 dark:hover:text-[#4DB6C9]"
-                >
-                  {sq.label}
-                </button>
-              ))}
-            </div>
-
-            <p className="mt-10 text-center text-xs text-slate-400 dark:text-slate-500">
-              Supports <span className="font-mono">&quot;exact phrase&quot;</span> ·{' '}
-              <span className="font-mono">-exclude</span> · <span className="font-mono">OR</span> ·{' '}
-              <span className="font-mono">site:</span> · <span className="font-mono">filetype:pdf</span> · Press{' '}
-              <span className="font-mono">/</span> to focus
-            </p>
-          </main>
-        )}
-
-        {route === 'results' && (
-          <main className="mx-auto max-w-[1120px] px-5 py-6 sm:px-6">
-            {/* Compact search bar */}
-            <div className="max-w-3xl">
+            <div className="w-full">
               <SearchBar
+                size="hero"
                 value={queryInput}
                 onChange={setQueryInput}
-                onSubmit={(q) => executeSearch({ q, page: 1 })}
-                size="compact"
-                languageHint={lang}
+                onSubmit={(q) => runSearch(q, 'all', 'any')}
+                historyVersion={historyVersion}
               />
             </div>
 
-            {/* Vertical tabs + controls row */}
-            <div className="mt-5 flex flex-col gap-3 border-b border-slate-200 pb-2.5 lg:flex-row lg:items-end lg:justify-between lg:pb-0 dark:border-[#262D38]">
-              <div role="tablist" aria-label="Search verticals" className="flex items-center gap-6 border-b border-slate-200 lg:border-b-0 dark:border-[#262D38]">
-                {([
-                  ['all', 'All'],
-                  ['images', 'Images'],
-                  ['videos', 'Videos'],
-                  ['news', 'News'],
-                ] as Array<[SearchTab, string]>).map(([id, label]) => (
-                  <button
-                    key={id}
-                    role="tab"
-                    type="button"
-                    aria-selected={tab === id}
-                    onClick={() => executeSearch({ q: activeQuery, tab: id, page: 1 })}
-                    className={`-mb-px whitespace-nowrap border-b-2 pb-2.5 text-sm font-medium transition-colors lg:pb-3 ${
-                      tab === id
-                        ? 'border-[#0F5C6E] text-[#0F5C6E] dark:border-[#4DB6C9] dark:text-[#4DB6C9]'
-                        : 'border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-[#E6EDF3]'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5 text-xs lg:pb-2.5">
-                <select
-                  aria-label="Filter by language"
-                  value={lang}
-                  onChange={(e) => executeSearch({ q: activeQuery, lang: e.target.value as LanguageCode | 'all', page: 1 })}
-                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 focus:border-[#0F5C6E] focus:outline-none dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-300"
-                >
-                  <option value="all">All languages</option>
-                  <option value="en">English</option>
-                  <option value="hi">Hindi (हिन्दी)</option>
-                  <option value="gu">Gujarati (ગુજરાતી)</option>
-                </select>
-
-                <select
-                  aria-label="Filter by date"
-                  value={dateFilter}
-                  onChange={(e) => executeSearch({ q: activeQuery, date: e.target.value as DateFilter, page: 1 })}
-                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 focus:border-[#0F5C6E] focus:outline-none dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-300"
-                >
-                  <option value="any">Any time</option>
-                  <option value="day">Past 24 hours</option>
-                  <option value="week">Past week</option>
-                  <option value="month">Past month</option>
-                  <option value="year">Past year</option>
-                </select>
-
-                {tab === 'all' && (
-                  <select
-                    aria-label="Filter by file type"
-                    value={filetype}
-                    onChange={(e) => executeSearch({ q: activeQuery, filetype: e.target.value as FileType | 'all', page: 1 })}
-                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 focus:border-[#0F5C6E] focus:outline-none dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-300"
-                  >
-                    <option value="all">All types</option>
-                    <option value="html">Web pages (HTML)</option>
-                    <option value="pdf">Documents (PDF)</option>
-                  </select>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => executeSearch({ q: activeQuery, safe: !safeSearch, page: 1 })}
-                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 font-medium transition-colors ${
-                    safeSearch
-                      ? 'border-[#0F5C6E]/40 bg-[#0F5C6E]/5 text-[#0F5C6E] dark:border-[#4DB6C9]/40 dark:bg-[#4DB6C9]/10 dark:text-[#4DB6C9]'
-                      : 'border-slate-200 bg-white text-slate-600 dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-400'
-                  }`}
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>SafeSearch: {safeSearch ? 'On' : 'Off'}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Results summary line (unboxed metadata) */}
-            {response && !loading && (
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <p className="tabular-nums">
-                  {response.totalResults} {response.totalResults === 1 ? 'result' : 'results'} in{' '}
-                  <span className="font-mono">{response.latencyMs} ms</span>
-                  {response.cached ? ' · Cached' : ''}
-                  {response.activeIndex ? ` · Index: ${response.activeIndex}` : ''}
-                </p>
-                {tab === 'all' && (
+            {recentHome.length > 0 && (
+              <div className="w-full mt-10 pt-6 border-t border-[#E5E2DC] dark:border-[#1E1E22]">
+                <div className="flex items-center justify-between mb-3">
+                  <span className="text-[11px] uppercase tracking-[0.16em] text-[#8E8A82] dark:text-[#6E6D75]">
+                    Recent searches
+                  </span>
                   <button
                     type="button"
-                    onClick={() => executeSearch({ q: activeQuery, explain: !explainAll, page })}
-                    className="font-medium text-slate-600 hover:text-[#0F5C6E] hover:underline dark:text-slate-400 dark:hover:text-[#4DB6C9]"
+                    onClick={() => navigateTo('history')}
+                    className="text-[12px] text-[#6A6760] dark:text-[#8E8D96] hover:text-[#9A7432] dark:hover:text-[#C9A461] transition-colors cursor-pointer"
                   >
-                    {explainAll ? 'Hide score math' : 'Preload explain scores'}
+                    View all
                   </button>
-                )}
-              </div>
-            )}
-
-            {/* Instant Answer Card */}
-            {response?.instantAnswer && tab === 'all' && !loading && (
-              <section
-                aria-label="Instant answer"
-                className="mt-4 max-w-3xl rounded-xl border border-slate-200 bg-white p-5 dark:border-[#262D38] dark:bg-[#161B22]"
-              >
-                <div className="mb-1 flex items-center gap-2 text-xs font-medium text-[#0F5C6E] dark:text-[#4DB6C9]">
-                  {response.instantAnswer.type === 'calculator' && <Calculator className="h-4 w-4" aria-hidden="true" />}
-                  {response.instantAnswer.type === 'unit' && <Ruler className="h-4 w-4" aria-hidden="true" />}
-                  {response.instantAnswer.type === 'time' && <Clock className="h-4 w-4" aria-hidden="true" />}
-                  <span>{response.instantAnswer.label}</span>
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {response.instantAnswer.expression}
-                </p>
-                <p className="mt-1 font-mono text-3xl font-semibold tabular-nums text-slate-900 dark:text-[#E6EDF3]">
-                  {response.instantAnswer.result}
-                </p>
-                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                  {response.instantAnswer.detail}
-                </p>
-              </section>
-            )}
-
-            {/* Spelling suggestion */}
-            {response?.didYouMean && !loading && (
-              <p className="mt-4 text-sm text-slate-600 dark:text-slate-300">
-                Did you mean{' '}
-                <button
-                  type="button"
-                  onClick={() => executeSearch({ q: response.didYouMean!, page: 1 })}
-                  className="font-semibold italic text-[#0F5C6E] hover:underline dark:text-[#4DB6C9]"
-                >
-                  {response.didYouMean}
-                </button>
-                ?
-              </p>
-            )}
-
-            {/* Loading skeletons */}
-            {loading && (
-              <div className="mt-6 max-w-3xl space-y-6" aria-busy="true" aria-label="Loading search results">
-                {[1, 2, 3, 4].map((n) => (
-                  <div key={n} className="space-y-2 border-b border-slate-200/70 pb-5 dark:border-[#262D38]">
-                    <div className="h-3.5 w-48 animate-pulse rounded bg-slate-200 dark:bg-slate-800" />
-                    <div className="h-5 w-3/4 animate-pulse rounded bg-slate-200 dark:bg-slate-800" />
-                    <div className="h-4 w-full animate-pulse rounded bg-slate-100 dark:bg-slate-800/70" />
-                    <div className="h-4 w-2/3 animate-pulse rounded bg-slate-100 dark:bg-slate-800/70" />
-                  </div>
-                ))}
+                <ul className="divide-y divide-[#ECE9E1] dark:divide-[#1A1A1E]">
+                  {recentHome.map((entry) => (
+                    <li key={entry.id}>
+                      <button
+                        type="button"
+                        onClick={() => runSearch(entry.query, entry.tab, 'any')}
+                        className="w-full py-2.5 flex items-center gap-3 text-left text-[14.5px] text-[#3D3B37] dark:text-[#C8C7CE] hover:text-[#9A7432] dark:hover:text-[#C9A461] transition-colors cursor-pointer group"
+                      >
+                        <Clock className="w-3.5 h-3.5 shrink-0 text-[#9B968D] dark:text-[#5E5D66] group-hover:text-[#9A7432] dark:group-hover:text-[#C9A461]" />
+                        <span className="truncate flex-1">{entry.query}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
 
-            {/* Error state */}
-            {error && !loading && (
-              <div
-                role="alert"
-                className="mt-8 max-w-2xl rounded-xl border border-red-200 bg-red-50 p-6 text-sm text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200"
-              >
-                <p className="font-semibold">Unable to complete search</p>
-                <p className="mt-1">{error}</p>
-                <button
-                  type="button"
-                  onClick={() => executeSearch({ q: activeQuery, page })}
-                  className="mt-4 rounded-lg bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800"
-                >
-                  Retry search
-                </button>
-              </div>
-            )}
-
-            {/* Results content */}
-            {response && !loading && !error && (
-              <div className="mt-4">
-                {tab === 'all' && (
-                  <div className="max-w-3xl">
-                    {response.results.length === 0 && !response.instantAnswer ? (
-                      <div className="my-10 rounded-xl border border-dashed border-slate-300 p-10 text-center dark:border-[#262D38]">
-                        <h2 className="text-lg font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                          No indexed pages matched &ldquo;{activeQuery}&rdquo;
-                        </h2>
-                        <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-                          Try fewer keywords, switch language filter to All, or check your spelling.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            executeSearch({ q: '', lang: 'all', date: 'any', filetype: 'all', page: 1 })
-                          }
-                          className="mt-5 rounded-lg bg-[#0F5C6E] px-4 py-2 text-xs font-medium text-white dark:bg-[#4DB6C9] dark:text-[#0D1117]"
-                        >
-                          Browse all indexed pages
-                        </button>
-                      </div>
-                    ) : (
-                      response.results.map((item) => (
-                        <ResultCard
-                          key={item.id}
-                          result={item}
-                          onRequestExplain={fetchExplainInPlace}
-                        />
-                      ))
-                    )}
-
-                    {/* Related Searches */}
-                    {response.relatedSearches.length > 0 && (
-                      <section className="mt-8 border-t border-slate-200 pt-6 dark:border-[#262D38]">
-                        <h2 className="mb-3 text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                          Related searches
-                        </h2>
-                        <div className="flex flex-wrap gap-2">
-                          {response.relatedSearches.map((rs) => (
-                            <button
-                              key={rs}
-                              type="button"
-                              onClick={() => executeSearch({ q: rs, page: 1 })}
-                              className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-[#0F5C6E] hover:text-[#0F5C6E] dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-300 dark:hover:border-[#4DB6C9] dark:hover:text-[#4DB6C9]"
-                            >
-                              {rs}
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-                    )}
-                  </div>
-                )}
-
-                {tab === 'images' &&
-                  (response.mediaResults.length > 0 ? (
-                    <div className="mt-2">
-                      <ImagesGrid items={response.mediaResults} />
-                    </div>
-                  ) : (
-                    <p className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-                      No indexed images matched this filter.
-                    </p>
-                  ))}
-
-                {tab === 'videos' &&
-                  (response.mediaResults.length > 0 ? (
-                    <div className="mt-2">
-                      <VideosGrid items={response.mediaResults} />
-                    </div>
-                  ) : (
-                    <p className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-                      No indexed videos matched this filter.
-                    </p>
-                  ))}
-
-                {tab === 'news' &&
-                  (response.mediaResults.length > 0 ? (
-                    <div className="mt-2 max-w-3xl">
-                      <NewsList items={response.mediaResults} />
-                    </div>
-                  ) : (
-                    <p className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-                      No indexed news stories matched this filter.
-                    </p>
-                  ))}
-
-                {/* Pagination */}
-                {response.totalPages > 1 && (
-                  <nav aria-label="Pagination" className="mt-8 flex items-center gap-2 pb-6">
-                    <button
-                      type="button"
-                      disabled={page <= 1}
-                      onClick={() => executeSearch({ q: activeQuery, page: page - 1 })}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 disabled:opacity-40 dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-300"
-                    >
-                      <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                      Previous
-                    </button>
-                    <span className="px-2 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                      Page {page} of {response.totalPages}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={page >= response.totalPages}
-                      onClick={() => executeSearch({ q: activeQuery, page: page + 1 })}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 disabled:opacity-40 dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-300"
-                    >
-                      Next
-                      <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </nav>
-                )}
-              </div>
-            )}
+            <button
+              type="button"
+              onClick={() => navigateTo('logos')}
+              className="mt-12 text-[12.5px] text-[#7A766E] dark:text-[#7E7D86] hover:text-[#9A7432] dark:hover:text-[#C9A461] underline decoration-[#DFDBD2] dark:decoration-[#2A2A30] underline-offset-4 transition-colors cursor-pointer"
+            >
+              Review 3 logo concepts &amp; pick your favorite
+            </button>
           </main>
         )}
 
-        {route === 'privacy' && (
-          <PrivacyPolicyPage onOpenTakedown={() => setRoute('takedown')} />
+        {view === 'search' && (
+          <main className="mx-auto max-w-4xl px-4 sm:px-6 pt-5 pb-20">
+            {/* Tabs + optional recency filter */}
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5E2DC] dark:border-[#202024]">
+              <div role="tablist" aria-label="Result categories" className="flex items-center gap-6">
+                {TABS.map((t) => {
+                  const active = tab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      role="tab"
+                      aria-selected={active}
+                      type="button"
+                      onClick={() => runSearch(activeQuery, t.id, dateFilter)}
+                      className={`pb-3 text-[13.5px] border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'border-[#9A7432] dark:border-[#C9A461] text-[#141416] dark:text-[#EDEDEF] font-medium'
+                          : 'border-transparent text-[#6A6760] dark:text-[#8E8D96] hover:text-[#141416] dark:hover:text-[#EDEDEF]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <select
+                value={dateFilter}
+                aria-label="Date range"
+                onChange={(e) => runSearch(activeQuery, tab, e.target.value as DateFilter)}
+                className="mb-2 bg-transparent text-[12.5px] text-[#6A6760] dark:text-[#8E8D96] hover:text-[#141416] dark:hover:text-[#EDEDEF] focus:outline-none cursor-pointer"
+              >
+                <option value="any">Any time</option>
+                <option value="day">Past 24 hours</option>
+                <option value="week">Past week</option>
+                <option value="month">Past month</option>
+                <option value="year">Past year</option>
+              </select>
+            </div>
+
+            {/* Quiet meta line */}
+            {meta && !loadingMeta && (
+              <div className="py-3 text-[12px] text-[#7A766E] dark:text-[#7E7D86] flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="tabular-nums">
+                  {meta.totalResults} {meta.totalResults === 1 ? 'result' : 'results'}
+                </span>
+                <span>· {meta.latencyMs} ms</span>
+                {meta.cached && <span>· Cached</span>}
+                {showRewrites && (
+                  <span className="truncate">
+                    · Also searched: {meta.rewrittenQueries.slice(1).join(', ')}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Instant Answer (calculator / unit conversion / world time) */}
+            {tab === 'all' && meta?.instantAnswer && (
+              <div className="mb-6 py-4 border-y border-[#E5E2DC] dark:border-[#242428] flex flex-wrap items-baseline justify-between gap-3">
+                <div>
+                  <p className="text-[11px] uppercase tracking-[0.14em] text-[#9A7432] dark:text-[#C9A461]">
+                    {meta.instantAnswer.label}
+                  </p>
+                  <p className="mt-1 font-serif text-3xl text-[#141416] dark:text-[#EDEDEF] tabular-nums">
+                    {meta.instantAnswer.result}
+                  </p>
+                </div>
+                <p className="text-[13px] text-[#6A6760] dark:text-[#8E8D96]">
+                  {meta.instantAnswer.expression} · {meta.instantAnswer.detail}
+                </p>
+              </div>
+            )}
+
+            {/* Fatal stream error */}
+            {streamError && (
+              <div className="my-6 py-4 border-t border-b border-[#9A7432]/50 dark:border-[#C9A461]/40 flex flex-wrap items-center justify-between gap-4">
+                <p className="text-[14px] text-[#5C5A55] dark:text-[#A9A8B0]">{streamError}</p>
+                <button
+                  type="button"
+                  onClick={() => runSearch(activeQuery, tab, dateFilter, true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] border border-[#DFDBD2] dark:border-[#2A2A30] cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Retry
+                </button>
+              </div>
+            )}
+
+            {/* Live search configuration or quota error */}
+            {!loadingMeta && meta?.searchError && (
+              <div className="mb-6 py-4 border-y border-[#E5E2DC] dark:border-[#242428] flex flex-wrap items-center justify-between gap-4">
+                <div className="max-w-2xl">
+                  <p className="text-[11.5px] uppercase tracking-[0.14em] text-[#9A7432] dark:text-[#C9A461] mb-1">
+                    Live web search unavailable
+                  </p>
+                  <p className="text-[14px] leading-relaxed text-[#524F49] dark:text-[#A9A8B0]">
+                    {meta.searchError}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => runSearch(activeQuery, tab, dateFilter, true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] border border-[#DFDBD2] dark:border-[#2A2A30] text-[#141416] dark:text-[#EDEDEF] hover:border-[#9A7432] dark:hover:border-[#C9A461] transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Retry
+                </button>
+              </div>
+            )}
+
+            {/* Streamed AI Overview (All tab) */}
+            {tab === 'all' && (
+              <div className="mb-6">
+                <AiOverview
+                  query={activeQuery}
+                  answer={aiAnswer}
+                  streaming={aiStreaming}
+                  aiError={aiError}
+                  followUps={followUps}
+                  sources={meta?.sources ?? []}
+                  cached={Boolean(meta?.cached)}
+                  citationsSummary={citationsSummary}
+                  onCitationClick={handleCitationClick}
+                  onFollowUpClick={(q) => runSearch(q, 'all', 'any')}
+                  onRetry={() => runSearch(activeQuery, tab, dateFilter, true)}
+                  hideRetry={Boolean(meta?.searchError)}
+                />
+              </div>
+            )}
+
+            {/* Results Area */}
+            {loadingMeta ? (
+              <ResultsSkeleton />
+            ) : meta ? (
+              <>
+                {tab === 'all' && (
+                  <div>
+                    {meta.sources.length > 0 ? (
+                      <>
+                        <p className="text-[11.5px] uppercase tracking-[0.16em] text-[#8E8A82] dark:text-[#6E6D75] mb-1">
+                          Sources
+                        </p>
+                        {meta.sources.map((src) => (
+                          <ResultCard
+                            key={src.id}
+                            source={src}
+                            highlighted={highlightedSource === src.index}
+                          />
+                        ))}
+                      </>
+                    ) : (
+                      !meta.searchError && (
+                        <p className="py-10 text-[15px] text-[#6A6760] dark:text-[#8E8D96]">
+                          No verified web results matched this query. Try simpler wording or a
+                          different phrasing.
+                        </p>
+                      )
+                    )}
+                  </div>
+                )}
+
+                {tab === 'images' && <ImagesGrid items={meta.images} />}
+                {tab === 'videos' && <VideosGrid items={meta.videos} />}
+                {tab === 'news' && <NewsList items={meta.news} />}
+              </>
+            ) : null}
+          </main>
         )}
 
-        {route === 'takedown' && <TakedownPage />}
-
-        {route === 'admin' && (
-          <AdminConsole
-            token={authToken}
-            user={user}
-            onAdminAuth={handleAuthChange}
+        {view === 'history' && (
+          <HistoryPage
+            onSelectQuery={(q, t) => runSearch(q, t, 'any')}
+            onHistoryChanged={() => setHistoryVersion((v) => v + 1)}
           />
         )}
+
+        {view === 'logos' && (
+          <LogoConceptsPage
+            activeConcept={logoConcept}
+            onPreviewConcept={handlePreviewLogo}
+            onBackHome={() => navigateTo('home')}
+          />
+        )}
+
+        {view === 'privacy' && <PrivacyPage />}
+        {view === 'takedown' && <TakedownPage />}
+        {view === 'admin' && <AdminConsole />}
       </div>
 
-      {/* Quiet Footer */}
-      <footer className="border-t border-slate-200/80 bg-[#F7F8FA] dark:border-[#262D38] dark:bg-[#0D1117]">
-        <div className="mx-auto flex max-w-[1280px] flex-wrap items-center justify-between gap-4 px-6 py-4 text-xs text-slate-500 dark:text-slate-400">
+      {/* Minimal restrained footer */}
+      <footer className="border-t border-[#E5E2DC]/80 dark:border-[#1E1E22] py-6">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 flex flex-wrap items-center justify-between gap-4 text-[12.5px] text-[#7A766E] dark:text-[#7E7D86]">
+          <span>Sarvagya</span>
           <div className="flex flex-wrap items-center gap-5">
-            <span>Sarvagya Search</span>
-            <button type="button" onClick={() => setRoute('privacy')} className="hover:text-slate-900 hover:underline dark:hover:text-[#E6EDF3]">
+            <button
+              type="button"
+              onClick={() => navigateTo('logos')}
+              className="hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer"
+            >
+              Logo concepts
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTo('history')}
+              className="hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer"
+            >
+              History
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTo('privacy')}
+              className="hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer"
+            >
               Privacy
             </button>
-            <button type="button" onClick={() => setRoute('takedown')} className="hover:text-slate-900 hover:underline dark:hover:text-[#E6EDF3]">
-              Removal request
+            <button
+              type="button"
+              onClick={() => navigateTo('takedown')}
+              className="hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer"
+            >
+              Removal
             </button>
-            <button type="button" onClick={() => setRoute('admin')} className="hover:text-slate-900 hover:underline dark:hover:text-[#E6EDF3]">
-              Admin Console
+            <button
+              type="button"
+              onClick={() => navigateTo('admin')}
+              className="hover:text-[#141416] dark:hover:text-[#EDEDEF] cursor-pointer"
+            >
+              Admin
             </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setDark((prev) => !prev)}
-            aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition-colors hover:border-[#0F5C6E] dark:border-[#262D38] dark:bg-[#161B22] dark:text-slate-300 dark:hover:border-[#4DB6C9]"
-          >
-            {dark ? <Sun className="h-3.5 w-3.5" aria-hidden="true" /> : <Moon className="h-3.5 w-3.5" aria-hidden="true" />}
-            <span>{dark ? 'Light mode' : 'Dark mode'}</span>
-          </button>
         </div>
       </footer>
 
       <AccountModal
         open={accountOpen}
-        onClose={() => setAccountOpen(false)}
         user={user}
-        token={authToken}
-        onAuthChange={handleAuthChange}
-        onSelectQuery={(q) => executeSearch({ q, page: 1 })}
+        onClose={() => setAccountOpen(false)}
+        onAuthChange={setUser}
       />
     </div>
   );

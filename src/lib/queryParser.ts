@@ -1,4 +1,14 @@
-import type { FileType, InstantAnswer, ParsedQuery } from './types';
+import type { FileType, InstantAnswer } from './types';
+
+export interface ParsedQuery {
+  raw: string;
+  phrases: string[];
+  excludes: string[];
+  sites: string[];
+  filetypes: FileType[];
+  orGroups: string[][];
+  positiveTerms: string[];
+}
 
 export function parseQuery(rawQuery: string): ParsedQuery {
   const raw = rawQuery.trim();

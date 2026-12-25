@@ -1,4 +1,3 @@
-export type LanguageCode = 'en' | 'hi' | 'gu';
 export type FileType = 'html' | 'pdf';
 export type SearchTab = 'all' | 'images' | 'videos' | 'news';
 export type DateFilter = 'any' | 'day' | 'week' | 'month' | 'year';
@@ -29,10 +28,7 @@ export interface SearchDocument {
   headings: string[];
   body: string;
   anchorText: string;
-  language: LanguageCode;
   fileType: FileType;
-  faviconLabel: string;
-  faviconColor: string;
   publishedAt: string;
   crawledAt: string;
   pagerank: number;
@@ -42,24 +38,49 @@ export interface SearchDocument {
   contentHash: string;
   simhash: string;
   dead: boolean;
-  thumbnailUrl?: string;
 }
 
-export interface MediaItem {
+export interface SourceResult {
+  index: number; // 1-based citation number
   id: string;
-  documentId: string;
-  kind: 'image' | 'video' | 'news';
   title: string;
-  description: string;
+  url: string;
+  domain: string;
+  snippet: string;
+  publishedAt?: string;
+  faviconUrl?: string;
+  imageUrl?: string;
+  sourceOrigin: 'web' | 'local';
+  score?: number;
+}
+
+export interface ImageResultItem {
+  id: string;
+  title: string;
+  imageUrl: string;
   sourceUrl: string;
   domain: string;
-  thumbnailUrl: string;
-  altText: string;
-  language: LanguageCode;
-  publishedAt: string;
-  duration?: string;
-  dimensions?: string;
-  safeFlag: boolean;
+  description?: string;
+}
+
+export interface VideoResultItem {
+  id: string;
+  title: string;
+  url: string;
+  domain: string;
+  thumbnailUrl?: string;
+  snippet: string;
+  publishedAt?: string;
+}
+
+export interface NewsResultItem {
+  id: string;
+  title: string;
+  url: string;
+  domain: string;
+  snippet: string;
+  publishedAt?: string;
+  thumbnailUrl?: string;
 }
 
 export interface LinkEdge {
@@ -105,15 +126,6 @@ export interface CrawlError {
   timestamp: string;
 }
 
-export interface QueryLog {
-  id: string;
-  query: string;
-  language: string;
-  resultCount: number;
-  latencyMs: number;
-  timestamp: string;
-}
-
 export interface TakedownRequest {
   id: string;
   targetUrl: string;
@@ -124,50 +136,6 @@ export interface TakedownRequest {
   createdAt: string;
 }
 
-export interface ScoreFieldContribution {
-  field: 'title' | 'headings' | 'url' | 'anchorText' | 'body';
-  rawBm25: number;
-  boost: number;
-  weighted: number;
-  matchedTerms: string[];
-}
-
-export interface ScoreExplanation {
-  totalScore: number;
-  bm25Total: number;
-  fieldContributions: ScoreFieldContribution[];
-  pagerankRaw: number;
-  pagerankContribution: number;
-  freshnessRaw: number;
-  freshnessContribution: number;
-  spamRaw: number;
-  spamPenalty: number;
-  phraseMatchBoost: number;
-}
-
-export interface SnippetSegment {
-  text: string;
-  highlighted: boolean;
-}
-
-export interface SearchResultItem {
-  id: string;
-  url: string;
-  domain: string;
-  title: string;
-  titleSegments: SnippetSegment[];
-  snippetSegments: SnippetSegment[];
-  language: LanguageCode;
-  fileType: FileType;
-  publishedAt: string;
-  faviconLabel: string;
-  faviconColor: string;
-  thumbnailUrl?: string;
-  isNews: boolean;
-  safeFlag: boolean;
-  explanation?: ScoreExplanation;
-}
-
 export interface InstantAnswer {
   type: 'calculator' | 'unit' | 'time';
   label: string;
@@ -176,39 +144,21 @@ export interface InstantAnswer {
   detail: string;
 }
 
-export interface SearchResponse {
+export interface SearchMetaPayload {
   query: string;
   tab: SearchTab;
+  rewrittenQueries: string[];
+  detectedStyle: string;
   totalResults: number;
-  page: number;
-  pageSize: number;
-  totalPages: number;
   latencyMs: number;
   cached: boolean;
-  didYouMean: string | null;
-  activeAlias: string;
-  activeIndex: string;
-  appliedOperators: {
-    phrases: string[];
-    excludes: string[];
-    sites: string[];
-    filetypes: FileType[];
-    hasOr: boolean;
-  };
+  searchProvider: 'tavily' | 'local-only' | 'none';
+  searchError?: string;
   instantAnswer: InstantAnswer | null;
-  relatedSearches: string[];
-  results: SearchResultItem[];
-  mediaResults: MediaItem[];
-}
-
-export interface ParsedQuery {
-  raw: string;
-  phrases: string[];
-  excludes: string[];
-  sites: string[];
-  filetypes: FileType[];
-  orGroups: string[][];
-  positiveTerms: string[];
+  sources: SourceResult[];
+  images: ImageResultItem[];
+  videos: VideoResultItem[];
+  news: NewsResultItem[];
 }
 
 export interface UserProfile {
@@ -216,30 +166,20 @@ export interface UserProfile {
   email: string;
   name: string;
   role: 'user' | 'admin';
-  historyEnabled: boolean;
   createdAt: string;
 }
 
-export interface SearchHistoryEntry {
+export interface LocalHistoryEntry {
   id: string;
   query: string;
   tab: SearchTab;
   timestamp: string;
 }
 
-export interface NDCGQueryResult {
-  query: string;
-  language: LanguageCode;
-  ndcgAt10: number;
-  topReturnedUrl: string;
-  relevantCount: number;
-}
-
 export interface AdminOverview {
-  indexAlias: string;
-  activeIndex: string;
-  indexSize: number;
-  mediaSize: number;
+  localIndexEnabled: boolean;
+  localIndexSize: number;
+  cacheEntries: number;
   domainCount: number;
   blockedDomainCount: number;
   frontierQueued: number;
@@ -249,10 +189,12 @@ export interface AdminOverview {
   totalQueries: number;
   zeroResultCount: number;
   p95LatencyMs: number;
-  cacheHitRate: number;
+  feedbackUp: number;
+  feedbackDown: number;
   pendingTakedowns: number;
-  lastReindexAt: string;
-  lastPageRankAt: string;
+  tavilyConfigured: boolean;
+  geminiConfigured: boolean;
+  geminiModel: string;
 }
 
 export const DEFAULT_RANKING_CONFIG: RankingConfig = {

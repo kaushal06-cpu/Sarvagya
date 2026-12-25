@@ -1,52 +1,99 @@
-import { ExternalLink, Play } from 'lucide-react';
-import { languageDisplayName } from '../lib/language';
-import type { MediaItem } from '../lib/types';
-import { isSafeHttpUrl } from '../lib/urlSafety';
+import { ArrowUpRight, Play } from 'lucide-react';
+import type { ImageResultItem, NewsResultItem, VideoResultItem } from '../lib/types';
 import { SafeThumbnail } from './BrandMark';
 
-function formatShortDate(iso: string): string {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return '';
-  return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric' }).format(
-    new Date(ms),
+function formatShortDate(raw?: string): string | null {
+  if (!raw) return null;
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return null;
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(dt);
+}
+
+export function ImagesGrid({ items }: { items: ImageResultItem[] }) {
+  if (items.length === 0) {
+    return (
+      <p className="py-12 text-[14.5px] text-[#6A6760] dark:text-[#8E8D96]">
+        No live image results were returned for this query.
+      </p>
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-5 py-4">
+      {items.map((item) => (
+        <a
+          key={item.id}
+          href={item.sourceUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="group block min-w-0"
+        >
+          <div className="aspect-[4/3] w-full overflow-hidden rounded-sm border border-[#E5E2DC] dark:border-[#242428] bg-[#F3F1EC] dark:bg-[#17171A]">
+            <SafeThumbnail
+              src={item.imageUrl}
+              alt={item.description || item.title}
+              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+            />
+          </div>
+          <p className="mt-2 text-[13px] leading-snug text-[#141416] dark:text-[#EDEDEF] line-clamp-2 group-hover:text-[#9A7432] dark:group-hover:text-[#C9A461] transition-colors">
+            {item.title}
+          </p>
+          <p className="mt-0.5 text-[11.5px] text-[#7A766E] dark:text-[#7E7D86] truncate">
+            {item.domain}
+          </p>
+        </a>
+      ))}
+    </div>
   );
 }
 
-export function ImagesGrid({ items }: { items: MediaItem[] }) {
+export function VideosGrid({ items }: { items: VideoResultItem[] }) {
+  if (items.length === 0) {
+    return (
+      <p className="py-12 text-[14.5px] text-[#6A6760] dark:text-[#8E8D96]">
+        No live video results were returned for this query.
+      </p>
+    );
+  }
+
   return (
-    <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 py-4">
       {items.map((item) => {
-        const href = isSafeHttpUrl(item.sourceUrl) ? item.sourceUrl : '#';
+        const dt = formatShortDate(item.publishedAt);
         return (
           <a
             key={item.id}
-            href={href}
+            href={item.url}
             target="_blank"
             rel="noopener noreferrer"
-            className="group overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors hover:border-[#0F5C6E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] dark:border-[#262D38] dark:bg-[#161B22] dark:hover:border-[#4DB6C9]"
+            className="group block border-b border-[#ECE9E1] dark:border-[#1D1D21] pb-5 min-w-0"
           >
-            <div className="aspect-[4/3] w-full overflow-hidden bg-slate-100 dark:bg-slate-800">
+            <div className="relative aspect-video w-full overflow-hidden rounded-sm border border-[#E5E2DC] dark:border-[#242428] bg-[#F3F1EC] dark:bg-[#17171A]">
               <SafeThumbnail
                 src={item.thumbnailUrl}
-                alt={item.altText}
-                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-                fallbackLabel={item.domain}
+                alt={item.title}
+                className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
               />
+              <span className="absolute bottom-2.5 right-2.5 w-8 h-8 rounded-full bg-[#141416]/85 text-[#FAF9F6] flex items-center justify-center">
+                <Play className="w-3.5 h-3.5 ml-0.5" fill="currentColor" />
+              </span>
             </div>
-            <div className="p-3.5">
-              <h3 className="line-clamp-1 text-sm font-semibold text-slate-900 group-hover:text-[#0F5C6E] dark:text-[#E6EDF3] dark:group-hover:text-[#4DB6C9]">
-                {item.title}
-              </h3>
-              <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-                <span className="truncate">{item.domain}</span>
-                {item.dimensions && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">{item.dimensions}</span>
-                  </>
-                )}
+            <p className="mt-3 text-[12px] text-[#6A6760] dark:text-[#8E8D96] truncate">
+              {item.domain}
+              {dt ? ` · ${dt}` : ''}
+            </p>
+            <h3 className="mt-1 font-serif text-[18px] leading-snug text-[#141416] dark:text-[#EDEDEF] group-hover:text-[#9A7432] dark:group-hover:text-[#C9A461] transition-colors line-clamp-2">
+              {item.title}
+            </h3>
+            {item.snippet && (
+              <p className="mt-1.5 text-[13.5px] leading-relaxed text-[#5C5A55] dark:text-[#9E9DA3] line-clamp-2">
+                {item.snippet}
               </p>
-            </div>
+            )}
           </a>
         );
       })}
@@ -54,96 +101,44 @@ export function ImagesGrid({ items }: { items: MediaItem[] }) {
   );
 }
 
-export function VideosGrid({ items }: { items: MediaItem[] }) {
-  return (
-    <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-      {items.map((item) => {
-        const href = isSafeHttpUrl(item.sourceUrl) ? item.sourceUrl : '#';
-        return (
-          <a
-            key={item.id}
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors hover:border-[#0F5C6E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E] dark:border-[#262D38] dark:bg-[#161B22] dark:hover:border-[#4DB6C9]"
-          >
-            <div className="relative aspect-[16/9] w-full overflow-hidden bg-slate-900">
-              <SafeThumbnail
-                src={item.thumbnailUrl}
-                alt={item.altText}
-                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-                fallbackLabel={item.domain}
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent" />
-              <div className="absolute inset-x-3 bottom-3 flex items-center justify-between text-white">
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium">
-                  <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                  Watch on source
-                </span>
-                {item.duration && (
-                  <span className="font-mono text-xs font-medium tabular-nums">{item.duration}</span>
-                )}
-              </div>
-            </div>
-            <div className="p-4">
-              <h3 className="text-base font-semibold leading-snug text-slate-900 group-hover:text-[#0F5C6E] dark:text-[#E6EDF3] dark:group-hover:text-[#4DB6C9]">
-                {item.title}
-              </h3>
-              <p className="mt-1.5 line-clamp-2 text-sm text-slate-600 dark:text-slate-300">
-                {item.description}
-              </p>
-              <p className="mt-2.5 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span>{item.domain}</span>
-                <span aria-hidden="true">·</span>
-                <span>{languageDisplayName(item.language)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">{formatShortDate(item.publishedAt)}</span>
-              </p>
-            </div>
-          </a>
-        );
-      })}
-    </div>
-  );
-}
+export function NewsList({ items }: { items: NewsResultItem[] }) {
+  if (items.length === 0) {
+    return (
+      <p className="py-12 text-[14.5px] text-[#6A6760] dark:text-[#8E8D96]">
+        No live news stories were returned for this query.
+      </p>
+    );
+  }
 
-export function NewsList({ items }: { items: MediaItem[] }) {
   return (
-    <div className="divide-y divide-slate-200 dark:divide-[#262D38]">
+    <div className="divide-y divide-[#ECE9E1] dark:divide-[#1D1D21]">
       {items.map((item) => {
-        const href = isSafeHttpUrl(item.sourceUrl) ? item.sourceUrl : '#';
+        const dt = formatShortDate(item.publishedAt);
         return (
-          <article key={item.id} className="flex flex-col gap-4 py-5 sm:flex-row sm:items-start">
-            <div className="min-w-0 flex-1">
-              <p className="mb-1 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span className="font-medium text-slate-700 dark:text-slate-300">{item.domain}</span>
-                <span aria-hidden="true">·</span>
-                <span>{languageDisplayName(item.language)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">{formatShortDate(item.publishedAt)}</span>
-              </p>
-              <h3 className="text-lg font-semibold leading-snug text-[#0F5C6E] dark:text-[#4DB6C9]">
-                <a
-                  href={href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-baseline gap-1.5 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5C6E]"
-                >
-                  <span>{item.title}</span>
-                  <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-50" aria-hidden="true" />
-                </a>
-              </h3>
-              <p className="mt-1.5 max-w-[68ch] text-[15px] leading-relaxed text-slate-600 dark:text-slate-300">
-                {item.description}
-              </p>
+          <article key={item.id} className="py-5">
+            <div className="flex items-center gap-2 text-[12px] text-[#6A6760] dark:text-[#8E8D96] mb-1.5">
+              <span className="font-medium text-[#3D3B37] dark:text-[#C8C7CE]">{item.domain}</span>
+              {dt && <span>· {dt}</span>}
             </div>
-            <div className="h-28 w-full shrink-0 overflow-hidden rounded-lg border border-slate-200 sm:h-24 sm:w-36 dark:border-[#262D38]">
-              <SafeThumbnail
-                src={item.thumbnailUrl}
-                alt={item.altText}
-                fallbackLabel={item.domain}
-              />
-            </div>
+            <h3 className="font-serif text-[19px] sm:text-[20px] font-normal leading-snug">
+              <a
+                href={item.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="group inline-flex items-start gap-1 text-[#141416] dark:text-[#EDEDEF] hover:text-[#9A7432] dark:hover:text-[#C9A461] transition-colors"
+              >
+                <span>{item.title}</span>
+                <ArrowUpRight
+                  className="w-3.5 h-3.5 mt-1.5 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity"
+                  strokeWidth={1.75}
+                />
+              </a>
+            </h3>
+            {item.snippet && (
+              <p className="mt-1.5 text-[14.5px] leading-[1.6] text-[#524F49] dark:text-[#A4A3AC] max-w-[68ch]">
+                {item.snippet}
+              </p>
+            )}
           </article>
         );
       })}
