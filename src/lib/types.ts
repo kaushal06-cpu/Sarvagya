@@ -40,6 +40,24 @@ export interface SearchDocument {
   dead: boolean;
 }
 
+export type SourceOrigin =
+  | 'serper'
+  | 'tavily'
+  | 'wikipedia'
+  | 'youtube'
+  | 'gdelt'
+  | 'local'
+  | 'web';
+
+export interface SourceFetchStatus {
+  id: 'serper' | 'tavily' | 'wikipedia' | 'youtube' | 'gdelt' | 'local';
+  label: string;
+  status: 'pending' | 'ok' | 'timeout' | 'error' | 'skipped' | 'not_configured';
+  count: number;
+  latencyMs: number;
+  error?: string;
+}
+
 export interface SourceResult {
   index: number; // 1-based citation number
   id: string;
@@ -50,9 +68,11 @@ export interface SourceResult {
   publishedAt?: string;
   faviconUrl?: string;
   imageUrl?: string;
-  sourceOrigin: 'web' | 'local' | 'wikipedia';
+  sourceOrigin: SourceOrigin;
+  sourcesUsed?: SourceOrigin[];
   score?: number;
   rrfScore?: number;
+  bm25Score?: number;
 }
 
 export interface ImageResultItem {
@@ -62,6 +82,7 @@ export interface ImageResultItem {
   sourceUrl: string;
   domain: string;
   description?: string;
+  sourceOrigin?: SourceOrigin;
 }
 
 export interface VideoResultItem {
@@ -76,6 +97,7 @@ export interface VideoResultItem {
   thumbnailUrl?: string;
   snippet: string;
   publishedAt?: string;
+  sourceOrigin?: SourceOrigin;
 }
 
 export interface NewsResultItem {
@@ -86,6 +108,7 @@ export interface NewsResultItem {
   snippet: string;
   publishedAt?: string;
   thumbnailUrl?: string;
+  sourceOrigin?: SourceOrigin;
 }
 
 export interface MapPlace {
@@ -198,12 +221,25 @@ export interface SearchMetaPayload {
   totalResults: number;
   latencyMs: number;
   resultsLatencyMs: number;
+  firstResultLatencyMs?: number;
   aiLatencyMs?: number;
   cached: boolean;
   isLiveQuery?: boolean;
   isPlaceQuery?: boolean;
   placeQuery?: string;
-  searchProvider: 'tavily' | 'youtube' | 'wikipedia-fallback' | 'local-only' | 'none';
+  searchProvider:
+    | 'multi'
+    | 'serper'
+    | 'tavily'
+    | 'youtube'
+    | 'gdelt'
+    | 'wikipedia-fallback'
+    | 'wikipedia'
+    | 'local-only'
+    | 'none';
+  streamingSources?: boolean;
+  allSourcesTimedOut?: boolean;
+  sourceStatuses?: SourceFetchStatus[];
   fallbackReason?: string;
   searchError?: string;
   videoError?: string;
@@ -259,10 +295,11 @@ export interface AdminOverview {
   feedbackUp: number;
   feedbackDown: number;
   pendingTakedowns: number;
+  serperConfigured: boolean;
   tavilyConfigured: boolean;
   youtubeConfigured: boolean;
   geminiConfigured: boolean;
-  geminiModel: string;
+  geminiModel?: string;
 }
 
 export const DEFAULT_RANKING_CONFIG: RankingConfig = {

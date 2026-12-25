@@ -14,10 +14,12 @@ import {
   validateCitations,
 } from './relevance';
 import { computeSimHash, hammingDistanceHex } from './simhash';
+import { sanitizeGeminiModelName } from '../../server/gemini';
 import {
   extractPlaceQuery,
   isLiveTimeSensitiveQuery,
   mergeWithRRF,
+  shouldQueryNewsForAll,
   shouldRewriteQuery,
 } from './rrf';
 import { detectInstantWidgetIntent, resolveKnownTimeZone } from './instantAnswers';
@@ -273,22 +275,29 @@ test('Live time-sensitive queries bypass cache and place queries detect map inte
 });
 
 test('mergeWithRRF fuses lists, deduplicates canonical URLs, caps domains, and reindexes', () => {
-  const mk = (id: string, url: string, domain: string, title: string, publishedAt?: string): SourceResult => ({
+  const mk = (
+    id: string,
+    url: string,
+    domain: string,
+    title: string,
+    publishedAt?: string,
+    snippet = 'Solar power grid engineering report detailing efficiency gains across modern installations.',
+  ): SourceResult => ({
     index: 0,
     id,
     title,
     url,
     domain,
-    snippet: 'Solar power grid engineering report detailing efficiency gains across modern installations.',
+    snippet,
     sourceOrigin: 'web',
     publishedAt,
   });
 
   const listA = [
     mk('a1', 'https://wikipedia.org/wiki/Solar_power', 'wikipedia.org', 'Solar power overview'),
-    mk('a2', 'https://blog.example/s1', 'blog.example', 'Solar blog 1'),
-    mk('a3', 'https://blog.example/s2', 'blog.example', 'Solar blog 2'),
-    mk('a4', 'https://blog.example/s3', 'blog.example', 'Solar blog 3'),
+    mk('a2', 'https://blog.example/s1', 'blog.example', 'Rooftop panel tilt angles', undefined, 'Comparing south-facing tilt optimization across northern latitudes.'),
+    mk('a3', 'https://blog.example/s2', 'blog.example', 'Inverter clipping explained', undefined, 'Why oversized DC arrays still yield higher annual kilowatt-hour totals.'),
+    mk('a4', 'https://blog.example/s3', 'blog.example', 'Battery thermal management', undefined, 'Liquid cooling loops extend lithium iron phosphate cycle lifespan.'),
   ];
   const listB = [
     mk('b1', 'https://www.wikipedia.org/wiki/Solar_power/', 'wikipedia.org', 'Solar power overview'),
@@ -364,6 +373,125 @@ test('Hinglish and non-English results survive relevance filtering via rewritten
   ]);
   assert.equal(kept.length, 1);
   assert.equal(kept[0].id, 'w1');
+});
+
+test('sanitizeGeminiModelName returns only gemini- prefixed names', () => {
+  assert.equal(sanitizeGeminiModelName('gemini-3.5-flash-lite'), 'gemini-3.5-flash-lite');
+  assert.equal(sanitizeGeminiModelName('gemini-helium'), 'gemini-helium');
+  assert.equal(sanitizeGeminiModelName('secret-internal-model'), undefined);
+  assert.equal(sanitizeGeminiModelName('gemini-2.5; rm -rf /'), undefined);
+  assert.equal(sanitizeGeminiModelName(''), undefined);
+  assert.equal(sanitizeGeminiModelName(undefined), undefined);
+});
+
+test('Indic live queries and news detection trigger properly', () => {
+  assert.equal(isLiveTimeSensitiveQuery('आज का टेम्परेचर क्या है भाई?'), true);
+  assert.equal(isLiveTimeSensitiveQuery('અમદાવાદનું હવામાન'), true);
+  assert.equal(shouldQueryNewsForAll('latest ISRO launch 2026'), true);
+  assert.equal(shouldQueryNewsForAll('आज के ताजा समाचार'), true);
+  assert.equal(shouldQueryNewsForAll('photosynthesis mechanism'), false);
+});
+
+test('mergeWithRRF applies BM25 reranking, corroboration, freshness on news, SimHash dedup, and adjacent domain diversity', () => {
+  const nowIso = new Date().toISOString();
+  const oldIso = new Date(Date.now() - 120 * 86_400_000).toISOString();
+
+  const listSerper: SourceResult[] = [
+    {
+      index: 0,
+      id: 's-1',
+      title: 'General energy overview',
+      url: 'https://news.example/old-energy',
+      domain: 'news.example',
+      snippet: 'Long historical review of power grids and turbines.',
+      sourceOrigin: 'serper',
+      sourcesUsed: ['serper'],
+      publishedAt: oldIso,
+    },
+    {
+      index: 0,
+      id: 's-2',
+      title: 'Perovskite solar tandem record efficiency breakthrough',
+      url: 'https://science.example/perovskite-record',
+      domain: 'science.example',
+      snippet: 'Researchers report a new perovskite tandem solar cell efficiency record in laboratory testing.',
+      sourceOrigin: 'serper',
+      sourcesUsed: ['serper'],
+      publishedAt: nowIso,
+    },
+    {
+      index: 0,
+      id: 's-3',
+      title: 'Perovskite solar tandem record efficiency breakthrough',
+      url: 'https://mirror.example/perovskite-copy',
+      domain: 'mirror.example',
+      snippet: 'Researchers report a new perovskite tandem solar cell efficiency record in laboratory testing.',
+      sourceOrigin: 'serper',
+      sourcesUsed: ['serper'],
+      publishedAt: nowIso,
+    },
+    {
+      index: 0,
+      id: 's-4',
+      title: 'Solar panel maintenance guide',
+      url: 'https://news.example/maintenance-1',
+      domain: 'news.example',
+      snippet: 'Tips for cleaning rooftop photovoltaic panels during dry seasons.',
+      sourceOrigin: 'serper',
+      sourcesUsed: ['serper'],
+    },
+  ];
+
+  const listTavily: SourceResult[] = [
+    {
+      index: 0,
+      id: 't-1',
+      title: 'Perovskite solar tandem record efficiency breakthrough',
+      url: 'https://www.science.example/perovskite-record/',
+      domain: 'science.example',
+      snippet: 'Researchers report a new perovskite tandem solar cell efficiency record in laboratory testing.',
+      sourceOrigin: 'tavily',
+      sourcesUsed: ['tavily'],
+      publishedAt: nowIso,
+    },
+    {
+      index: 0,
+      id: 't-2',
+      title: 'Breaking grid battery storage update',
+      url: 'https://grid.example/fresh-update',
+      domain: 'grid.example',
+      snippet: 'Grid-scale storage capacity expanded sharply this week.',
+      sourceOrigin: 'tavily',
+      sourcesUsed: ['tavily'],
+      publishedAt: nowIso,
+    },
+  ];
+
+  const ranked = mergeWithRRF([listSerper, listTavily], 'perovskite tandem efficiency', {
+    k: 60,
+    tab: 'news',
+    maxPerDomain: 2,
+    maxResults: 10,
+  });
+
+  // Corroborated + BM25 + fresh item wins #1
+  assert.equal(ranked[0].domain, 'science.example');
+  assert.deepEqual(ranked[0].sourcesUsed?.sort(), ['serper', 'tavily']);
+  assert.ok((ranked[0].bm25Score ?? 0) > 0.5);
+
+  // Near-duplicate mirror should be removed by SimHash
+  assert.equal(
+    ranked.some((r) => r.domain === 'mirror.example'),
+    false,
+  );
+
+  // Adjacent domain diversity check
+  for (let i = 1; i < ranked.length; i += 1) {
+    const otherExists = ranked.slice(i).some((r) => r.domain !== ranked[i - 1].domain);
+    if (otherExists) {
+      assert.notEqual(ranked[i].domain, ranked[i - 1].domain);
+    }
+  }
 });
 
 

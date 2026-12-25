@@ -364,6 +364,7 @@ export class SarvagyaDB {
       snippet: (h.doc.description || h.doc.body.slice(0, 220)).trim(),
       publishedAt: h.doc.published_at,
       sourceOrigin: 'local',
+      sourcesUsed: ['local'],
       score: Math.round(h.score * 100) / 100,
     }));
   }
@@ -587,10 +588,11 @@ export class SarvagyaDB {
 
   public getOverview(options: {
     localIndexEnabled: boolean;
+    serperConfigured: boolean;
     tavilyConfigured: boolean;
     youtubeConfigured: boolean;
     geminiConfigured: boolean;
-    geminiModel: string;
+    geminiModel?: string;
   }): AdminOverview {
     const docCount = (this.db.prepare('SELECT COUNT(*) AS c FROM documents WHERE dead = 0').get() as { c: number }).c;
     const cacheEntries = (this.db.prepare('SELECT COUNT(*) AS c FROM search_cache WHERE expires_at > ?').get(Date.now()) as { c: number }).c;
@@ -626,10 +628,11 @@ export class SarvagyaDB {
       feedbackUp: fbUp,
       feedbackDown: fbDown,
       pendingTakedowns: pendingTd,
+      serperConfigured: options.serperConfigured,
       tavilyConfigured: options.tavilyConfigured,
       youtubeConfigured: options.youtubeConfigured,
       geminiConfigured: options.geminiConfigured,
-      geminiModel: options.geminiModel,
+      ...(options.geminiModel ? { geminiModel: options.geminiModel } : {}),
     };
   }
 }

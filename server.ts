@@ -6,21 +6,24 @@ import { createServer as createViteServer } from 'vite';
 import { SarvagyaDB } from './server/db';
 import {
   chatAiModeWithGemini,
-  getGeminiModel,
+  getPublicGeminiModel,
   identifyImageWithGemini,
   isGeminiConfigured,
   rewriteQueryWithGemini,
+  sanitizeGeminiModelName,
   streamAiOverview,
   synthesizeSpeechWithGemini,
   transcribeAudioWithGemini,
   translateTextWithGemini,
 } from './server/gemini';
+import { searchGdeltNews } from './server/gdelt';
 import { fetchCurrency, fetchDictionary, fetchWeather, resolveCityGeo } from './server/instant';
 import {
   fetchOsrmRoute,
   reverseGeocodeNominatim,
   searchNominatimPlaces,
 } from './server/nominatim';
+import { isSerperConfigured, searchSerper } from './server/serper';
 import { getSetupStatuses, logStartupKeySummary, testSetupService } from './server/setup';
 import { isTavilyConfigured, searchTavilyOne } from './server/tavily';
 import { searchWikipediaFallback } from './server/wikipedia';
@@ -36,16 +39,21 @@ import {
   extractPlaceQuery,
   isLiveTimeSensitiveQuery,
   mergeWithRRF,
+  shouldQueryNewsForAll,
   shouldRewriteQuery,
 } from './src/lib/rrf';
 import { isSafeHttpUrl } from './src/lib/urlSafety';
 import type {
   DateFilter,
+  ImageResultItem,
   KnowledgePanelData,
+  NewsResultItem,
   RankingConfig,
   SearchMetaPayload,
   SearchTab,
+  SourceFetchStatus,
   SourceResult,
+  VideoResultItem,
 } from './src/lib/types';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -226,7 +234,71 @@ function sseWrite(res: Response, event: string, data: unknown): void {
 }
 
 function buildCacheKey(query: string, tab: SearchTab, dateFilter: DateFilter): string {
-  return `v3|${tab}|${dateFilter}|${ENABLE_LOCAL_INDEX ? 'local' : 'web'}|${query.trim().toLowerCase()}`;
+  return `v4|${tab}|${dateFilter}|${ENABLE_LOCAL_INDEX ? 'local' : 'web'}|${query.trim().toLowerCase()}`;
+}
+
+function dedupeImages(lists: ImageResultItem[][]): ImageResultItem[] {
+  const seen = new Set<string>();
+  const out: ImageResultItem[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      const key = item.imageUrl.trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function dedupeVideos(lists: VideoResultItem[][]): VideoResultItem[] {
+  const seen = new Set<string>();
+  const out: VideoResultItem[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      const key = (item.videoId ? `yt:${item.videoId}` : item.url).trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function dedupeAndSortNews(lists: NewsResultItem[][]): NewsResultItem[] {
+  const seen = new Set<string>();
+  const out: NewsResultItem[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      let key = item.url.trim().toLowerCase();
+      try {
+        const u = new URL(item.url);
+        key = `${u.hostname.replace(/^www\./, '').toLowerCase()}${u.pathname.replace(/\/+$/, '').toLowerCase()}`;
+      } catch {
+        // use raw lowercase URL
+      }
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+  }
+  out.sort((a, b) => {
+    const ta = a.publishedAt ? Date.parse(a.publishedAt) : NaN;
+    const tb = b.publishedAt ? Date.parse(b.publishedAt) : NaN;
+    const va = Number.isFinite(ta) ? ta : 0;
+    const vb = Number.isFinite(tb) ? tb : 0;
+    return vb - va;
+  });
+  return out;
+}
+
+function friendlyClientError(err: unknown, fallback: string): string {
+  const msg = err instanceof Error ? err.message : '';
+  if (/free tier is not available|Settings > Secrets/i.test(msg)) return msg;
+  if (/timed out/i.test(msg)) return 'This request took too long to respond. Please try again.';
+  if (/429|rate limit|quota/i.test(msg)) return 'The service is busy right now. Please try again shortly.';
+  if (/not configured|missing/i.test(msg)) return 'This feature is not configured on the server yet.';
+  return fallback;
 }
 
 async function createApp() {
@@ -254,14 +326,14 @@ async function createApp() {
   const mapLimiter = createRateLimiter('maps', 25, 60_000);
   const adminLimiter = createRateLimiter('admin', 40, 60_000);
 
-  // --- Health & Setup Status (never exposes secret values) ---
+  // --- Health & Setup Status (never exposes secret values or arbitrary model strings) ---
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
+      serperConfigured: isSerperConfigured(),
       tavilyConfigured: isTavilyConfigured(),
       youtubeConfigured: isYouTubeConfigured(),
       geminiConfigured: isGeminiConfigured(),
-      geminiModel: getGeminiModel(),
       localIndexEnabled: ENABLE_LOCAL_INDEX,
       adminEnvConfigured: db.isAdminEnvConfigured(),
       database: 'sqlite',
@@ -272,14 +344,23 @@ async function createApp() {
   app.get('/api/setup/status', (_req, res) => {
     res.json({
       services: getSetupStatuses(),
-      geminiModel: getGeminiModel(),
       timestamp: new Date().toISOString(),
     });
   });
 
   app.post('/api/setup/test', writeLimiter, async (req, res) => {
     const serviceId = typeof req.body?.serviceId === 'string' ? req.body.serviceId.trim() : '';
-    const allowed = new Set(['gemini', 'tavily', 'youtube', 'wikipedia', 'open-meteo', 'frankfurter', 'nominatim']);
+    const allowed = new Set([
+      'gemini',
+      'serper',
+      'tavily',
+      'youtube',
+      'wikipedia',
+      'gdelt',
+      'open-meteo',
+      'frankfurter',
+      'nominatim',
+    ]);
     if (!allowed.has(serviceId)) {
       res.status(400).json({ error: 'Unknown service id.' });
       return;
@@ -293,7 +374,7 @@ async function createApp() {
     res.json({ suggestions: [] });
   });
 
-  // --- Fast Streaming Search + Parallel Rewrite + RRF Ranking (SSE) ---
+  // --- Fast Parallel Streaming Search + RRF(k=60) + BM25 Ranking (SSE) ---
   app.get('/api/search/stream', searchLimiter, async (req, res) => {
     const startTime = Date.now();
     const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 300) : '';
@@ -329,6 +410,8 @@ async function createApp() {
         resultsLatencyMs: Date.now() - startTime,
         cached: false,
         searchProvider: 'none',
+        streamingSources: false,
+        sourceStatuses: [],
         instantAnswer: null,
         sources: [],
         images: [],
@@ -356,18 +439,22 @@ async function createApp() {
     const isLiveQuery = isLiveTimeSensitiveQuery(rawQuery);
     const cacheKey = buildCacheKey(rawQuery, tab, dateFilter);
 
-    // Check cache (NEVER cache live/time/weather/currency/price queries!)
-    if (!retry && !isLiveQuery && tab !== 'videos') {
+    // Check cache (NEVER cache live/time/weather/currency/price/news queries)
+    if (!retry && !isLiveQuery && tab !== 'videos' && tab !== 'news') {
       const cachedRaw = db.getCached(cacheKey);
       if (cachedRaw) {
         try {
           const cached = JSON.parse(cachedRaw) as CachedSearchRecord;
           const latency = Date.now() - startTime;
+          const safeModel = sanitizeGeminiModelName(cached.meta.aiModelUsed);
           sseWrite(res, 'meta', {
             ...cached.meta,
+            aiModelUsed: safeModel,
             cached: true,
+            streamingSources: false,
             latencyMs: latency,
             resultsLatencyMs: latency,
+            firstResultLatencyMs: latency,
           });
           if (cached.answer) sseWrite(res, 'delta', cached.answer);
           if (cached.aiError) sseWrite(res, 'ai_error', { message: cached.aiError });
@@ -378,6 +465,7 @@ async function createApp() {
             citationsValid: cached.citationsValid,
             cached: true,
             aiLatencyMs: 0,
+            aiModelUsed: safeModel,
             answer: cached.answer,
           });
           db.logSearchMetric(cached.meta.totalResults, latency);
@@ -390,169 +478,389 @@ async function createApp() {
     }
 
     try {
-      // Dedicated YouTube Data API v3 branch for Videos tab
-      if (tab === 'videos') {
-        const yt = await searchYouTubeVideos(rawQuery, db, abortController.signal);
-        const resultsLatencyMs = Date.now() - startTime;
-        const meta: SearchMetaPayload = {
-          query: rawQuery,
-          tab,
-          rewrittenQueries: [rawQuery],
-          detectedStyle: 'same as user',
-          totalResults: yt.videos.length,
-          latencyMs: resultsLatencyMs,
-          resultsLatencyMs,
-          cached: yt.cached,
-          isLiveQuery,
-          searchProvider: yt.videos.length > 0 ? 'youtube' : 'none',
-          videoError: yt.error,
-          instantAnswer: null,
-          sources: [],
-          images: [],
-          videos: yt.videos,
-          news: [],
-        };
-        sseWrite(res, 'meta', meta);
-        sseWrite(res, 'done', {
-          followUps: [],
-          relatedSearches: [],
-          knowledgePanel: null,
-          citationsValid: { validIndices: [], invalidIndices: [], citationCount: 0 },
-          cached: yt.cached,
-          aiLatencyMs: 0,
-        });
-        db.logSearchMetric(yt.videos.length, resultsLatencyMs);
-        res.end();
-        return;
-      }
-
       const instantAnswer = tab === 'all' ? computeInstantAnswer(rawQuery) : null;
       const placeQuery = tab === 'all' ? extractPlaceQuery(rawQuery) : null;
       const blockedDomains = db.getBlockedDomainSet();
+      const queryGdeltForAll = shouldQueryNewsForAll(rawQuery) || isLiveQuery;
 
-      // SPEED: Launch original Tavily query (1 query by default to save credits!)
-      // and conditionally run Gemini rewrite IN PARALLEL only when useful.
-      const wantRewrite = shouldRewriteQuery(rawQuery) && isGeminiConfigured();
-      const rewritePromise: Promise<{
+      const serperReady = isSerperConfigured();
+      const tavilyReady = isTavilyConfigured();
+      const youtubeReady = isYouTubeConfigured();
+
+      const statusMap = new Map<SourceFetchStatus['id'], SourceFetchStatus>();
+      const registerStatus = (
+        id: SourceFetchStatus['id'],
+        label: string,
+        status: SourceFetchStatus['status'],
+      ) => {
+        statusMap.set(id, { id, label, status, count: 0, latencyMs: 0 });
+      };
+
+      if (tab === 'all') {
+        registerStatus('serper', 'Serper', serperReady ? 'pending' : 'not_configured');
+        registerStatus('tavily', 'Tavily', tavilyReady ? 'pending' : 'not_configured');
+        registerStatus('wikipedia', 'Wikipedia', 'pending');
+        registerStatus('youtube', 'YouTube', youtubeReady ? 'pending' : 'not_configured');
+        registerStatus('gdelt', 'GDELT', queryGdeltForAll ? 'pending' : 'skipped');
+        registerStatus('local', 'Local', ENABLE_LOCAL_INDEX ? 'pending' : 'skipped');
+      } else if (tab === 'images') {
+        registerStatus('serper', 'Serper', serperReady ? 'pending' : 'not_configured');
+        registerStatus('tavily', 'Tavily', tavilyReady ? 'pending' : 'not_configured');
+        registerStatus('wikipedia', 'Wikipedia', 'pending');
+      } else if (tab === 'videos') {
+        registerStatus('youtube', 'YouTube', youtubeReady ? 'pending' : 'not_configured');
+        registerStatus('serper', 'Serper', serperReady ? 'pending' : 'not_configured');
+      } else if (tab === 'news') {
+        registerStatus('gdelt', 'GDELT', 'pending');
+        registerStatus('serper', 'Serper', serperReady ? 'pending' : 'not_configured');
+        registerStatus('tavily', 'Tavily', tavilyReady ? 'pending' : 'not_configured');
+      }
+
+      // Launch query rewrite in parallel ONLY when helpful — NEVER block search results on Gemini.
+      let rewriteResult: {
         rewrittenQueries: string[];
         detectedStyle: string;
-        modelUsed?: string;
         fallbackNotice?: string;
-      }> = wantRewrite
+      } = { rewrittenQueries: [rawQuery], detectedStyle: 'same as user' };
+      const wantRewrite = shouldRewriteQuery(rawQuery) && isGeminiConfigured();
+      const rewritePromise = wantRewrite
         ? rewriteQueryWithGemini(rawQuery)
-        : Promise.resolve({ rewrittenQueries: [rawQuery], detectedStyle: 'same as user' });
+            .then((r) => {
+              rewriteResult = r;
+              return r;
+            })
+            .catch(() => rewriteResult)
+        : Promise.resolve(rewriteResult);
 
-      const primaryTavilyPromise = searchTavilyOne(
-        rawQuery,
-        tab,
-        dateFilter,
-        blockedDomains,
-        abortController.signal,
-      );
+      const sourcesByOrigin = new Map<SourceFetchStatus['id'], SourceResult[]>();
+      const imagesByOrigin = new Map<SourceFetchStatus['id'], ImageResultItem[]>();
+      const videosByOrigin = new Map<SourceFetchStatus['id'], VideoResultItem[]>();
+      const newsByOrigin = new Map<SourceFetchStatus['id'], NewsResultItem[]>();
+      const contributedProviders = new Set<SourceFetchStatus['id']>();
 
-      const primaryBundle = await primaryTavilyPromise;
-      const localSources: SourceResult[] =
-        ENABLE_LOCAL_INDEX && tab === 'all' ? db.searchLocalIndex(rawQuery, 4) : [];
+      let firstResultLatencyMs: number | undefined;
+      let pendingCount = Array.from(statusMap.values()).filter((s) => s.status === 'pending').length;
 
-      // Always await parallel rewrite before filtering or falling back so Hinglish and
-      // non-English queries keep strong cross-lingual matches.
-      const rewriteResult = await rewritePromise;
-      const queryCandidates = Array.from(new Set([rawQuery, ...rewriteResult.rewrittenQueries]));
-      const detectedStyle = rewriteResult.detectedStyle;
+      const buildMetaPayload = (streamingSources: boolean): SearchMetaPayload => {
+        const candidates = Array.from(new Set([rawQuery, ...rewriteResult.rewrittenQueries]));
+        const rawSourceLists = Array.from(sourcesByOrigin.values()).filter((l) => l.length > 0);
+        const listsForRrf: SourceResult[][] =
+          tab === 'all'
+            ? rawSourceLists.map((list) => {
+                const filtered = filterRelevantResults(list, candidates);
+                return filtered.length > 0 ? filtered : list;
+              })
+            : rawSourceLists;
 
-      const filteredPrimary = filterRelevantResults(primaryBundle.sources, queryCandidates);
-      let combinedSources = mergeWithRRF(
-        filteredPrimary.length > 0 ? [filteredPrimary, localSources] : [primaryBundle.sources, localSources],
-        rawQuery,
-        { maxPerDomain: 3, maxResults: 12 },
-      );
+        const mergedSources =
+          tab === 'all' || tab === 'news'
+            ? mergeWithRRF(listsForRrf, rawQuery, {
+                k: 60,
+                tab,
+                isLiveQuery,
+                maxPerDomain: 3,
+                maxResults: 30,
+              })
+            : [];
+        const mergedImages = tab === 'images' || tab === 'all' ? dedupeImages(Array.from(imagesByOrigin.values())) : [];
+        const mergedVideos = tab === 'videos' ? dedupeVideos(Array.from(videosByOrigin.values())) : [];
+        const mergedNews = tab === 'news' ? dedupeAndSortNews(Array.from(newsByOrigin.values())) : [];
 
-      let combinedImages = primaryBundle.images;
-      let searchProvider: SearchMetaPayload['searchProvider'] =
-        combinedSources.length > 0 || combinedImages.length > 0 || !primaryBundle.error
-          ? 'tavily'
-          : localSources.length > 0
-            ? 'local-only'
-            : 'none';
-      let fallbackReason: string | undefined;
-      let effectiveSearchError = primaryBundle.error;
+        const totalResults =
+          tab === 'images'
+            ? mergedImages.length
+            : tab === 'videos'
+              ? mergedVideos.length
+              : tab === 'news'
+                ? mergedNews.length
+                : mergedSources.length;
 
-      // NEVER AN EMPTY SEARCH: When Tavily is missing, invalid, out of quota, errored,
-      // or returned zero results, fall back to the free Wikipedia Search API (EN/HI/GU)
-      // clearly labelled as limited results.
-      const needsWikiFallback =
-        tab !== 'news'
-          ? Boolean(primaryBundle.error) || (tab === 'images' ? combinedImages.length === 0 : combinedSources.length === 0)
-          : Boolean(primaryBundle.error) && combinedSources.length === 0;
+        const elapsed = Date.now() - startTime;
+        if (firstResultLatencyMs === undefined && totalResults > 0) {
+          firstResultLatencyMs = elapsed;
+        }
 
-      if (needsWikiFallback && !abortController.signal.aborted) {
-        const wiki = await searchWikipediaFallback(
-          queryCandidates,
-          tab,
-          blockedDomains,
-          abortController.signal,
-        );
-        if (wiki.sources.length > 0 || wiki.images.length > 0) {
-          combinedSources = mergeWithRRF([wiki.sources, localSources], rawQuery, {
-            maxPerDomain: 4,
-            maxResults: 10,
-          });
-          if (combinedImages.length === 0 && wiki.images.length > 0) {
-            combinedImages = wiki.images;
+        const statuses = Array.from(statusMap.values());
+        const anyTimedOut = statuses.some((s) => s.status === 'timeout');
+        const anyOk = statuses.some((s) => s.status === 'ok');
+        const allSourcesTimedOut = !streamingSources && totalResults === 0 && anyTimedOut && !anyOk;
+
+        let searchProvider: SearchMetaPayload['searchProvider'] = 'none';
+        if (contributedProviders.size > 1) {
+          searchProvider = 'multi';
+        } else if (contributedProviders.size === 1) {
+          const only = Array.from(contributedProviders)[0];
+          searchProvider = only === 'local' ? 'local-only' : only;
+        }
+
+        let searchError: string | undefined;
+        let videoError: string | undefined;
+        if (!streamingSources && totalResults === 0) {
+          const allUnconfigured = statuses.every(
+            (s) => s.status === 'not_configured' || s.status === 'skipped',
+          );
+          if (allSourcesTimedOut) {
+            const msg = 'Search sources timed out after 3s. Please retry.';
+            if (tab === 'videos') videoError = msg;
+            else searchError = msg;
+          } else if (allUnconfigured) {
+            const msg = 'No search providers are configured for this tab yet. Visit Setup status to add keys.';
+            if (tab === 'videos') videoError = msg;
+            else searchError = msg;
+          } else if (!anyOk && statuses.some((s) => s.status === 'error')) {
+            const msg = 'Search sources are temporarily unavailable. Please try again in a moment.';
+            if (tab === 'videos') videoError = msg;
+            else searchError = msg;
           }
-          searchProvider = 'wikipedia-fallback';
-          fallbackReason = primaryBundle.error
-            ? `Limited results from Wikipedia because live web search is unavailable: ${primaryBundle.error}`
-            : 'Limited results from Wikipedia because live web search returned no matches for this query.';
-          effectiveSearchError = undefined;
-        } else if (wiki.error && !effectiveSearchError) {
-          effectiveSearchError = wiki.error;
+        }
+
+        return {
+          query: rawQuery,
+          tab,
+          rewrittenQueries: rewriteResult.rewrittenQueries,
+          detectedStyle: rewriteResult.detectedStyle,
+          totalResults,
+          latencyMs: elapsed,
+          resultsLatencyMs: elapsed,
+          firstResultLatencyMs,
+          cached: false,
+          isLiveQuery,
+          isPlaceQuery: Boolean(placeQuery),
+          placeQuery: placeQuery || undefined,
+          searchProvider,
+          streamingSources,
+          allSourcesTimedOut,
+          sourceStatuses: statuses,
+          searchError,
+          videoError,
+          aiFallbackNotice: rewriteResult.fallbackNotice,
+          instantAnswer,
+          sources: mergedSources,
+          images: mergedImages,
+          videos: mergedVideos,
+          news: mergedNews,
+        };
+      };
+
+      const recordAndEmit = (
+        id: SourceFetchStatus['id'],
+        outcome: {
+          count: number;
+          latencyMs: number;
+          timedOut?: boolean;
+          error?: string;
+          sources?: SourceResult[];
+          images?: ImageResultItem[];
+          videos?: VideoResultItem[];
+          news?: NewsResultItem[];
+        },
+      ) => {
+        pendingCount = Math.max(0, pendingCount - 1);
+        const cur = statusMap.get(id);
+        if (cur) {
+          cur.count = outcome.count;
+          cur.latencyMs = outcome.latencyMs;
+          if (outcome.timedOut) {
+            cur.status = 'timeout';
+            cur.error = 'Timed out (3s)';
+          } else if (outcome.error && outcome.count === 0) {
+            cur.status = 'error';
+            cur.error = outcome.error;
+          } else {
+            cur.status = 'ok';
+          }
+        }
+        if (outcome.sources && outcome.sources.length > 0) sourcesByOrigin.set(id, outcome.sources);
+        if (outcome.images && outcome.images.length > 0) imagesByOrigin.set(id, outcome.images);
+        if (outcome.videos && outcome.videos.length > 0) videosByOrigin.set(id, outcome.videos);
+        if (outcome.news && outcome.news.length > 0) newsByOrigin.set(id, outcome.news);
+        if (outcome.count > 0) contributedProviders.add(id);
+
+        if (!abortController.signal.aborted && pendingCount > 0) {
+          sseWrite(res, 'meta', buildMetaPayload(true));
+        }
+      };
+
+      const tasks: Array<Promise<void>> = [];
+
+      if (tab === 'all' || tab === 'images' || tab === 'videos' || tab === 'news') {
+        if (serperReady) {
+          tasks.push(
+            searchSerper(rawQuery, tab, dateFilter, blockedDomains, abortController.signal)
+              .then((bundle) => {
+                const count =
+                  tab === 'images'
+                    ? bundle.images.length
+                    : tab === 'videos'
+                      ? bundle.videos.length
+                      : tab === 'news'
+                        ? bundle.news.length
+                        : bundle.sources.length;
+                recordAndEmit('serper', {
+                  count,
+                  latencyMs: bundle.latencyMs,
+                  timedOut: bundle.timedOut,
+                  error: bundle.error,
+                  sources: bundle.sources,
+                  images: bundle.images,
+                  videos: bundle.videos,
+                  news: bundle.news,
+                });
+              })
+              .catch(() => {
+                recordAndEmit('serper', {
+                  count: 0,
+                  latencyMs: Date.now() - startTime,
+                  error: 'Serper search is temporarily unavailable.',
+                });
+              }),
+          );
         }
       }
 
-      const resultsLatencyMs = Date.now() - startTime;
-      const totalResults =
-        tab === 'images'
-          ? combinedImages.length
-          : tab === 'news'
-            ? primaryBundle.news.length
-            : combinedSources.length;
-
-      const initialMeta: SearchMetaPayload = {
-        query: rawQuery,
-        tab,
-        rewrittenQueries: rewriteResult.rewrittenQueries,
-        detectedStyle,
-        totalResults,
-        latencyMs: resultsLatencyMs,
-        resultsLatencyMs,
-        cached: false,
-        isLiveQuery,
-        isPlaceQuery: Boolean(placeQuery),
-        placeQuery: placeQuery || undefined,
-        searchProvider,
-        fallbackReason,
-        searchError: effectiveSearchError,
-        aiFallbackNotice: rewriteResult.fallbackNotice,
-        instantAnswer,
-        sources: combinedSources,
-        images: combinedImages,
-        videos: [],
-        news: primaryBundle.news,
-      };
-
-      // Emit results FIRST before starting AI streaming
-      if (!abortController.signal.aborted) {
-        sseWrite(res, 'meta', initialMeta);
+      if (tab === 'all' || tab === 'images' || tab === 'news') {
+        if (tavilyReady) {
+          tasks.push(
+            searchTavilyOne(rawQuery, tab, dateFilter, blockedDomains, abortController.signal)
+              .then((bundle) => {
+                const count =
+                  tab === 'images'
+                    ? bundle.images.length
+                    : tab === 'news'
+                      ? bundle.news.length
+                      : bundle.sources.length;
+                recordAndEmit('tavily', {
+                  count,
+                  latencyMs: bundle.latencyMs,
+                  timedOut: bundle.timedOut,
+                  error: bundle.error,
+                  sources: bundle.sources,
+                  images: bundle.images,
+                  news: bundle.news,
+                });
+              })
+              .catch(() => {
+                recordAndEmit('tavily', {
+                  count: 0,
+                  latencyMs: Date.now() - startTime,
+                  error: 'Tavily search is temporarily unavailable.',
+                });
+              }),
+          );
+        }
       }
-      db.logSearchMetric(totalResults, resultsLatencyMs);
+
+      if (tab === 'all' || tab === 'images') {
+        tasks.push(
+          searchWikipediaFallback([rawQuery], tab, blockedDomains, abortController.signal)
+            .then((bundle) => {
+              const count = tab === 'images' ? bundle.images.length : bundle.sources.length;
+              recordAndEmit('wikipedia', {
+                count,
+                latencyMs: bundle.latencyMs,
+                timedOut: bundle.timedOut,
+                error: bundle.error,
+                sources: bundle.sources,
+                images: bundle.images,
+              });
+            })
+            .catch(() => {
+              recordAndEmit('wikipedia', {
+                count: 0,
+                latencyMs: Date.now() - startTime,
+                error: 'Wikipedia is temporarily unavailable.',
+              });
+            }),
+        );
+      }
+
+      if ((tab === 'all' || tab === 'videos') && youtubeReady) {
+        tasks.push(
+          searchYouTubeVideos(rawQuery, db, abortController.signal, {
+            maxResults: tab === 'videos' ? 16 : 6,
+          })
+            .then((yt) => {
+              const count = tab === 'videos' ? yt.videos.length : yt.sources.length;
+              recordAndEmit('youtube', {
+                count,
+                latencyMs: yt.latencyMs,
+                timedOut: yt.timedOut,
+                error: yt.error,
+                sources: tab === 'all' ? yt.sources : undefined,
+                videos: tab === 'videos' ? yt.videos : undefined,
+              });
+            })
+            .catch(() => {
+              recordAndEmit('youtube', {
+                count: 0,
+                latencyMs: Date.now() - startTime,
+                error: 'YouTube search is temporarily unavailable.',
+              });
+            }),
+        );
+      }
+
+      if (tab === 'news' || (tab === 'all' && queryGdeltForAll)) {
+        tasks.push(
+          searchGdeltNews(rawQuery, dateFilter, blockedDomains, abortController.signal)
+            .then((bundle) => {
+              const count = tab === 'news' ? bundle.news.length : bundle.sources.length;
+              recordAndEmit('gdelt', {
+                count,
+                latencyMs: bundle.latencyMs,
+                timedOut: bundle.timedOut,
+                error: bundle.error,
+                sources: bundle.sources,
+                news: tab === 'news' ? bundle.news : undefined,
+              });
+            })
+            .catch(() => {
+              recordAndEmit('gdelt', {
+                count: 0,
+                latencyMs: Date.now() - startTime,
+                error: 'GDELT news is temporarily unavailable.',
+              });
+            }),
+        );
+      }
+
+      if (tab === 'all' && ENABLE_LOCAL_INDEX) {
+        tasks.push(
+          Promise.resolve().then(() => {
+            const t0 = Date.now();
+            const local = db.searchLocalIndex(rawQuery, 6);
+            recordAndEmit('local', {
+              count: local.length,
+              latencyMs: Date.now() - t0,
+              sources: local,
+            });
+          }),
+        );
+      }
+
+      await Promise.allSettled(tasks);
+
+      // Build final settled meta without blocking on Gemini
+      const finalInitialMeta = buildMetaPayload(false);
+      if (!abortController.signal.aborted) {
+        sseWrite(res, 'meta', finalInitialMeta);
+      }
+      db.logSearchMetric(finalInitialMeta.totalResults, finalInitialMeta.resultsLatencyMs);
 
       if (abortController.signal.aborted) {
         res.end();
         return;
       }
 
-      // Stream AI Overview strictly on All tab
+      // Let in-flight rewrite settle only after results are already on screen (bounded wait <= 1s)
+      if (wantRewrite) {
+        await Promise.race([
+          rewritePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+        ]);
+      }
+
+      // Stream AI Overview strictly on All tab, grounded in final [1..N] source list
       let finalAnswer = '';
       let followUps: string[] = [];
       let relatedSearches: string[] = [];
@@ -564,18 +872,20 @@ async function createApp() {
 
       if (tab === 'all') {
         if (!isGeminiConfigured()) {
-          aiError = 'AI Overview is unavailable because GEMINI_API_KEY is not configured on the server.';
+          aiError = 'AI Overview is unavailable until GEMINI_API_KEY is configured on the server.';
           sseWrite(res, 'ai_error', { message: aiError });
-        } else if (combinedSources.length === 0 && effectiveSearchError) {
-          aiError = 'AI Overview needs retrieved sources to stay grounded. Verify your search key on the Setup page and retry.';
+        } else if (finalInitialMeta.sources.length === 0) {
+          aiError = finalInitialMeta.allSourcesTimedOut
+            ? 'AI Overview paused because search sources timed out. Retry to generate a cited overview.'
+            : 'AI Overview needs retrieved sources to stay grounded. Try rephrasing or check Setup status.';
           sseWrite(res, 'ai_error', { message: aiError });
         } else {
           const aiStart = Date.now();
           try {
             const result = await streamAiOverview({
               query: rawQuery,
-              detectedStyle,
-              sources: combinedSources,
+              detectedStyle: rewriteResult.detectedStyle,
+              sources: finalInitialMeta.sources,
               signal: abortController.signal,
               onDelta: (chunk) => {
                 if (!abortController.signal.aborted) {
@@ -584,39 +894,48 @@ async function createApp() {
               },
             });
             aiLatencyMs = Date.now() - aiStart;
-            finalAnswer = stripInvalidCitations(result.fullText, combinedSources.length);
+            finalAnswer = stripInvalidCitations(result.fullText, finalInitialMeta.sources.length);
             followUps = result.followUps;
             relatedSearches = result.relatedSearches;
             knowledgePanel = result.knowledgePanel;
-            aiModelUsed = result.modelUsed;
+            aiModelUsed = sanitizeGeminiModelName(result.modelUsed);
             if (result.fallbackNotice) aiFallbackNotice = result.fallbackNotice;
           } catch (err) {
             aiLatencyMs = Date.now() - aiStart;
-            const msg = err instanceof Error ? err.message : 'AI Overview failed.';
-            aiError = /429|quota|rate/i.test(msg)
-              ? 'AI Overview hit a rate limit. Your retrieved results are shown below — try again shortly.'
-              : `AI Overview could not complete: ${msg}`;
+            const msg = err instanceof Error ? err.message : '';
+            if (/free tier is not available|Settings > Secrets/i.test(msg)) {
+              aiError = msg;
+            } else if (/429|quota|rate/i.test(msg)) {
+              aiError = 'AI Overview hit a rate limit. Your retrieved results are shown below — try again shortly.';
+            } else {
+              aiError = 'AI Overview could not complete right now. Your retrieved results are shown below.';
+            }
             sseWrite(res, 'ai_error', { message: aiError });
           }
         }
       }
 
-      const citationsValid = validateCitations(finalAnswer, combinedSources);
+      const citationsValid = validateCitations(finalAnswer, finalInitialMeta.sources);
       const finalMeta: SearchMetaPayload = {
-        ...initialMeta,
+        ...finalInitialMeta,
+        rewrittenQueries: rewriteResult.rewrittenQueries,
+        detectedStyle: rewriteResult.detectedStyle,
         aiLatencyMs,
-        aiModelUsed,
+        ...(aiModelUsed ? { aiModelUsed } : {}),
         aiFallbackNotice,
         knowledgePanel,
         relatedSearches,
         peopleAlsoAsk: followUps,
       };
 
-      // Cache only non-live Tavily-backed successful results (never lock fallback results in cache)
+      // Cache only non-live successful results (never cache timeouts, news, videos, or errors)
       if (
         !isLiveQuery &&
-        searchProvider === 'tavily' &&
-        !primaryBundle.error &&
+        tab !== 'news' &&
+        tab !== 'videos' &&
+        finalInitialMeta.searchProvider !== 'none' &&
+        !finalInitialMeta.allSourcesTimedOut &&
+        finalInitialMeta.totalResults > 0 &&
         !aiError &&
         (tab !== 'all' || finalAnswer.length > 0)
       ) {
@@ -637,20 +956,20 @@ async function createApp() {
           relatedSearches,
           knowledgePanel,
           rewrittenQueries: rewriteResult.rewrittenQueries,
-          detectedStyle,
+          detectedStyle: rewriteResult.detectedStyle,
           citationsValid,
           cached: false,
           aiLatencyMs,
-          aiModelUsed,
+          ...(aiModelUsed ? { aiModelUsed } : {}),
           aiFallbackNotice,
           answer: finalAnswer,
         });
       }
       res.end();
-    } catch (err) {
+    } catch {
       if (!abortController.signal.aborted) {
         sseWrite(res, 'error', {
-          message: err instanceof Error ? err.message : 'Unexpected search error.',
+          message: 'Search encountered a temporary issue. Please try again.',
         });
       }
       res.end();
@@ -670,7 +989,7 @@ async function createApp() {
       res.json({ text });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Could not transcribe audio.',
+        error: friendlyClientError(err, 'Could not transcribe audio right now.'),
       });
     }
   });
@@ -690,7 +1009,7 @@ async function createApp() {
       }
       res.json({ audioBase64, mimeType: 'audio/wav' });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'TTS failed.' });
+      res.status(500).json({ error: friendlyClientError(err, 'Voice synthesis is temporarily unavailable.') });
     }
   });
 
@@ -708,7 +1027,7 @@ async function createApp() {
       res.json(result);
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Could not analyze image.',
+        error: friendlyClientError(err, 'Could not analyze image right now.'),
       });
     }
   });
@@ -724,11 +1043,22 @@ async function createApp() {
         return;
       }
 
-      // Ground fresh first turn or follow-up with 1 live Tavily search when available
+      // Ground fresh first turn or follow-up with live parallel search when available
       let sources: SourceResult[] = [];
-      if (isTavilyConfigured()) {
-        const bundle = await searchTavilyOne(message, 'all', 'any', db.getBlockedDomainSet());
-        sources = bundle.sources.slice(0, 6);
+      if (isSerperConfigured() || isTavilyConfigured()) {
+        const [sRes, tRes] = await Promise.all([
+          isSerperConfigured()
+            ? searchSerper(message, 'all', 'any', db.getBlockedDomainSet())
+            : Promise.resolve({ sources: [] }),
+          isTavilyConfigured()
+            ? searchTavilyOne(message, 'all', 'any', db.getBlockedDomainSet())
+            : Promise.resolve({ sources: [] }),
+        ]);
+        sources = mergeWithRRF([sRes.sources, tRes.sources], message, {
+          k: 60,
+          maxPerDomain: 2,
+          maxResults: 6,
+        });
       }
 
       const out = await chatAiModeWithGemini({
@@ -744,7 +1074,7 @@ async function createApp() {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'AI Mode chat failed.',
+        error: friendlyClientError(err, 'AI Mode is temporarily unavailable.'),
       });
     }
   });
@@ -811,7 +1141,7 @@ async function createApp() {
       const data = await fetchWeather(city, coords);
       res.json(data);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Weather lookup failed.' });
+      res.status(400).json({ error: friendlyClientError(err, 'Weather lookup failed for that location.') });
     }
   });
 
@@ -823,7 +1153,7 @@ async function createApp() {
       const data = await fetchCurrency(amount, from, to);
       res.json(data);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Currency lookup failed.' });
+      res.status(400).json({ error: friendlyClientError(err, 'Currency conversion is temporarily unavailable.') });
     }
   });
 
@@ -833,7 +1163,7 @@ async function createApp() {
       const data = await fetchDictionary(word);
       res.json(data);
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : 'Dictionary lookup failed.' });
+      res.status(404).json({ error: friendlyClientError(err, 'Could not find a definition for that word.') });
     }
   });
 
@@ -848,7 +1178,7 @@ async function createApp() {
       const data = await translateTextWithGemini(text, targetLang);
       res.json(data);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Translation failed.' });
+      res.status(500).json({ error: friendlyClientError(err, 'Translation is temporarily unavailable.') });
     }
   });
 
@@ -975,10 +1305,11 @@ async function createApp() {
     res.json({
       overview: db.getOverview({
         localIndexEnabled: ENABLE_LOCAL_INDEX,
+        serperConfigured: isSerperConfigured(),
         tavilyConfigured: isTavilyConfigured(),
         youtubeConfigured: isYouTubeConfigured(),
         geminiConfigured: isGeminiConfigured(),
-        geminiModel: getGeminiModel(),
+        geminiModel: getPublicGeminiModel(),
       }),
       domains: db.getDomains(),
       frontier: db.getFrontier(40),

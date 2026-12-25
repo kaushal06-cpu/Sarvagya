@@ -11,7 +11,6 @@ import type { SetupKeyTestResult, SetupServiceStatus } from '../lib/types';
 
 export function SetupStatusPage({ onBackHome }: { onBackHome: () => void }) {
   const [services, setServices] = useState<SetupServiceStatus[]>([]);
-  const [geminiModel, setGeminiModel] = useState('gemini-helium');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -22,12 +21,11 @@ export function SetupStatusPage({ onBackHome }: { onBackHome: () => void }) {
     setError(null);
     try {
       const res = await fetch('/api/setup/status');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as { services: SetupServiceStatus[]; geminiModel: string };
+      if (!res.ok) throw new Error('status');
+      const data = (await res.json()) as { services: SetupServiceStatus[] };
       setServices(data.services ?? []);
-      setGeminiModel(data.geminiModel || 'gemini-helium');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to check setup status.');
+    } catch {
+      setError('Unable to check setup status right now.');
     } finally {
       setLoading(false);
     }
@@ -92,11 +90,7 @@ export function SetupStatusPage({ onBackHome }: { onBackHome: () => void }) {
             Setup status
           </h1>
           <p className="mt-2 text-[14.5px] text-[#5C5A55] dark:text-[#9E9DA3]">
-            Verify server keys and live service connectivity without exposing secret values. Active
-            primary model:{' '}
-            <code className="font-mono text-[13px] text-[#141416] dark:text-[#EDEDEF]">
-              {geminiModel}
-            </code>
+            Verify server keys and live service connectivity without exposing secret values.
           </p>
         </div>
 

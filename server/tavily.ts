@@ -8,11 +8,15 @@ import type {
   VideoResultItem,
 } from '../src/lib/types';
 
+export const TAVILY_TIMEOUT_MS = 3000;
+
 export interface TavilySearchBundle {
   sources: SourceResult[];
   images: ImageResultItem[];
   videos: VideoResultItem[];
   news: NewsResultItem[];
+  latencyMs: number;
+  timedOut?: boolean;
   error?: string;
 }
 
@@ -43,6 +47,13 @@ function mapTimeRange(date: DateFilter): string | undefined {
   return undefined;
 }
 
+class TavilyTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`Tavily timed out after ${Math.round(ms / 1000)}s.`);
+    this.name = 'TimeoutError';
+  }
+}
+
 export async function runSingleTavilyRequest(params: {
   query: string;
   topic: 'general' | 'news';
@@ -50,14 +61,20 @@ export async function runSingleTavilyRequest(params: {
   maxResults: number;
   timeRange?: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<TavilyApiResponse> {
   const apiKey = process.env.TAVILY_API_KEY?.trim();
   if (!apiKey) {
-    throw new Error('TAVILY_API_KEY is not configured');
+    throw new Error('Tavily search is not configured.');
   }
 
+  const timeoutMs = params.timeoutMs ?? TAVILY_TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   const onParentAbort = () => controller.abort();
   params.signal?.addEventListener('abort', onParentAbort, { once: true });
 
@@ -85,15 +102,20 @@ export async function runSingleTavilyRequest(params: {
     });
 
     if (response.status === 429) {
-      throw new Error('Live search quota reached (429). Please retry in a moment.');
+      throw new Error('Tavily search limit reached. Showing results from other sources.');
     }
     if (response.status === 401 || response.status === 403) {
-      throw new Error('Live search authentication failed. Verify TAVILY_API_KEY.');
+      throw new Error('Tavily search could not authenticate. Please verify the server configuration.');
     }
     if (!response.ok) {
-      throw new Error(`Live search returned HTTP ${response.status}.`);
+      throw new Error('Tavily search is temporarily unavailable.');
     }
     return (await response.json()) as TavilyApiResponse;
+  } catch (err) {
+    if (timedOut) {
+      throw new TavilyTimeoutError(timeoutMs);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     params.signal?.removeEventListener('abort', onParentAbort);
@@ -104,7 +126,7 @@ export function normalizeTavilyPayload(
   payload: TavilyApiResponse,
   tab: SearchTab,
   blockedDomains: Set<string>,
-): TavilySearchBundle {
+): Omit<TavilySearchBundle, 'latencyMs'> {
   const sources: SourceResult[] = [];
   const images: ImageResultItem[] = [];
   const videos: VideoResultItem[] = [];
@@ -125,25 +147,27 @@ export function normalizeTavilyPayload(
 
     sources.push({
       index: sources.length + 1,
-      id: `web-${sources.length + 1}`,
+      id: `tavily-${sources.length + 1}`,
       title,
       url,
       domain,
       snippet,
       publishedAt: r.published_date,
       faviconUrl: r.favicon && isSafeHttpUrl(r.favicon) ? r.favicon : undefined,
-      sourceOrigin: 'web',
+      sourceOrigin: 'tavily',
+      sourcesUsed: ['tavily'],
       score: r.score,
     });
 
     if (tab === 'news') {
       news.push({
-        id: `news-${news.length + 1}`,
+        id: `tavily-news-${news.length + 1}`,
         title,
         url,
         domain,
         snippet,
         publishedAt: r.published_date,
+        sourceOrigin: 'tavily',
       });
     }
   }
@@ -157,15 +181,15 @@ export function normalizeTavilyPayload(
     const domain = extractDomain(imgUrl);
     if (blockedDomains.has(domain)) continue;
 
-    // Best-effort match to a retrieved source page from the same host for "Open source page"
     const matchingPage = sources.find((s) => s.domain === domain);
     images.push({
-      id: `img-${images.length + 1}`,
+      id: `tavily-img-${images.length + 1}`,
       title: desc || matchingPage?.title || domain,
       imageUrl: imgUrl,
       sourceUrl: matchingPage?.url || imgUrl,
       domain: matchingPage?.domain || domain,
       description: desc || undefined,
+      sourceOrigin: 'tavily',
     });
   }
 
@@ -178,15 +202,17 @@ export async function searchTavilyOne(
   dateFilter: DateFilter = 'any',
   blockedDomains: Set<string> = new Set(),
   signal?: AbortSignal,
+  timeoutMs = TAVILY_TIMEOUT_MS,
 ): Promise<TavilySearchBundle> {
+  const start = Date.now();
   if (!isTavilyConfigured()) {
     return {
       sources: [],
       images: [],
       videos: [],
       news: [],
-      error:
-        'Live web search is not configured yet. Add TAVILY_API_KEY in Settings → Secrets (or .env) to fetch live web, image, and news results.',
+      latencyMs: 0,
+      error: 'Tavily search is not configured.',
     };
   }
 
@@ -195,21 +221,40 @@ export async function searchTavilyOne(
       query,
       topic: tab === 'news' ? 'news' : 'general',
       includeImages: tab === 'images' || tab === 'all',
-      maxResults: tab === 'images' ? 10 : 10,
+      maxResults: tab === 'images' ? 12 : 12,
       timeRange: mapTimeRange(dateFilter),
       signal,
+      timeoutMs,
     });
-    return normalizeTavilyPayload(payload, tab, blockedDomains);
+    const normalized = normalizeTavilyPayload(payload, tab, blockedDomains);
+    return { ...normalized, latencyMs: Date.now() - start };
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      return { sources: [], images: [], videos: [], news: [] };
+    const latencyMs = Date.now() - start;
+    if (err instanceof TavilyTimeoutError) {
+      return {
+        sources: [],
+        images: [],
+        videos: [],
+        news: [],
+        latencyMs,
+        timedOut: true,
+        error: err.message,
+      };
     }
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { sources: [], images: [], videos: [], news: [], latencyMs };
+    }
+    const friendly =
+      err instanceof Error && /Tavily search/.test(err.message)
+        ? err.message
+        : 'Tavily search is temporarily unavailable.';
     return {
       sources: [],
       images: [],
       videos: [],
       news: [],
-      error: err instanceof Error ? err.message : 'Live search failed.',
+      latencyMs,
+      error: friendly,
     };
   }
 }

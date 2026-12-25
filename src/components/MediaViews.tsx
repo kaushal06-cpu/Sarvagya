@@ -1,7 +1,17 @@
 import { useEffect, useState } from 'react';
 import { ArrowUpRight, Check, Copy, ExternalLink, Play, X } from 'lucide-react';
-import type { ImageResultItem, NewsResultItem, VideoResultItem } from '../lib/types';
+import type { ImageResultItem, NewsResultItem, SourceOrigin, VideoResultItem } from '../lib/types';
 import { SafeThumbnail } from './BrandMark';
+
+const SOURCE_ORIGIN_LABELS: Record<SourceOrigin, string> = {
+  serper: 'Serper',
+  tavily: 'Tavily',
+  wikipedia: 'Wikipedia',
+  youtube: 'YouTube',
+  gdelt: 'GDELT',
+  local: 'Local',
+  web: 'Web',
+};
 
 function formatShortDate(raw?: string): string | null {
   if (!raw) return null;
@@ -70,6 +80,7 @@ export function ImagesGrid({ items }: { items: ImageResultItem[] }) {
             </p>
             <p className="mt-0.5 text-[11.5px] text-[#7A766E] dark:text-[#7E7D86] truncate">
               {item.domain}
+              {item.sourceOrigin ? ` · ${SOURCE_ORIGIN_LABELS[item.sourceOrigin] || item.sourceOrigin}` : ''}
             </p>
           </button>
         ))}
@@ -202,6 +213,7 @@ export function VideosGrid({ items }: { items: VideoResultItem[] }) {
                 {item.channelTitle || item.domain}
                 {item.viewCount ? ` · ${item.viewCount}` : ''}
                 {dt ? ` · ${dt}` : ''}
+                {item.sourceOrigin ? ` · ${SOURCE_ORIGIN_LABELS[item.sourceOrigin] || item.sourceOrigin}` : ''}
               </p>
             </article>
           );
@@ -288,9 +300,14 @@ export function NewsList({ items }: { items: NewsResultItem[] }) {
         const dt = formatShortDate(item.publishedAt);
         return (
           <article key={item.id} className="py-5">
-            <div className="flex items-center gap-2 text-[12px] text-[#6A6760] dark:text-[#8E8D96] mb-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#6A6760] dark:text-[#8E8D96] mb-1.5">
               <span className="font-medium text-[#3D3B37] dark:text-[#C8C7CE]">{item.domain}</span>
               {dt && <span>· {dt}</span>}
+              {item.sourceOrigin && (
+                <span className="font-mono text-[10.5px] uppercase tracking-[0.06em] text-[#9A7432] dark:text-[#C9A461]">
+                  · {SOURCE_ORIGIN_LABELS[item.sourceOrigin] || item.sourceOrigin}
+                </span>
+              )}
             </div>
             <h3 className="font-serif text-[19px] sm:text-[20px] font-normal leading-snug">
               <a

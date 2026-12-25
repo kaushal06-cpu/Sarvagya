@@ -1,12 +1,22 @@
 import { GoogleGenAI } from '@google/genai';
 import type { KnowledgePanelData, SourceResult } from '../src/lib/types';
 
+export function sanitizeGeminiModelName(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim() || '';
+  if (!trimmed) return undefined;
+  return /^gemini-[a-z0-9._-]+$/i.test(trimmed) ? trimmed : undefined;
+}
+
 export function getGeminiModel(): string {
-  return process.env.GEMINI_MODEL?.trim() || 'gemini-helium';
+  return sanitizeGeminiModelName(process.env.GEMINI_MODEL) || 'gemini-helium';
+}
+
+export function getPublicGeminiModel(): string | undefined {
+  return sanitizeGeminiModelName(getGeminiModel());
 }
 
 export function getGeminiFallbackModel(): string {
-  return process.env.GEMINI_FALLBACK_MODEL?.trim() || 'gemini-3.5-flash-lite';
+  return sanitizeGeminiModelName(process.env.GEMINI_FALLBACK_MODEL) || 'gemini-3.5-flash-lite';
 }
 
 export function isGeminiConfigured(): boolean {
@@ -14,10 +24,13 @@ export function isGeminiConfigured(): boolean {
 }
 
 let cachedClient: GoogleGenAI | null = null;
+let cachedClientKey = '';
 function getClient(): GoogleGenAI {
-  if (!cachedClient) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (!cachedClient || cachedClientKey !== apiKey) {
+    cachedClientKey = apiKey;
     cachedClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
   }
@@ -26,10 +39,13 @@ function getClient(): GoogleGenAI {
 
 // Audio transcription and TTS require v1beta (dedicated module-scope client per SDK guidance).
 let cachedAudioClient: GoogleGenAI | null = null;
+let cachedAudioClientKey = '';
 function getAudioClient(): GoogleGenAI {
-  if (!cachedAudioClient) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (!cachedAudioClient || cachedAudioClientKey !== apiKey) {
+    cachedAudioClientKey = apiKey;
     cachedAudioClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       apiVersion: 'v1beta',
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
@@ -52,13 +68,34 @@ function raceWithTimeout<T>(promise: Promise<T>, ms: number, label: string): Pro
   ]);
 }
 
+function isGeminiBillingUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : '';
+  return /free tier is not available|project-unavailable|billing|paid tier/i.test(msg);
+}
+
+function isGeminiAuthOrBillingError(err: unknown): boolean {
+  const status = (err as { status?: number } | null)?.status;
+  const msg = err instanceof Error ? err.message : '';
+  return (
+    status === 401 ||
+    status === 403 ||
+    isGeminiBillingUnavailableError(err) ||
+    /api[_ ]?key[_ ]?invalid|unauthenticated|permission[_ ]?denied|invalid api key|401|403/i.test(msg)
+  );
+}
+
 function summarizeGeminiError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/timed out/i.test(msg)) return msg;
-  if (/429|quota|rate/i.test(msg)) return 'Rate limit or quota reached (429).';
-  if (/401|403|api key|unauthenticated/i.test(msg)) return 'Authentication failed — check GEMINI_API_KEY.';
-  if (/404|not found|unsupported/i.test(msg)) return `Model unavailable: ${msg.slice(0, 120)}`;
-  return msg.slice(0, 160);
+  const msg = err instanceof Error ? err.message : '';
+  if (/timed out/i.test(msg)) return 'The AI service took too long to respond.';
+  if (isGeminiBillingUnavailableError(err)) {
+    return 'The Gemini API free tier is not available for this project. Enable billing or select another API key in Settings > Secrets.';
+  }
+  if (isGeminiAuthOrBillingError(err)) {
+    return 'The AI service could not authenticate. Check your GEMINI_API_KEY in Settings > Secrets.';
+  }
+  if (/429|quota|rate/i.test(msg)) return 'The AI service is busy right now. Please try again shortly.';
+  if (/404|not found|unsupported/i.test(msg)) return 'The configured AI model is currently unavailable.';
+  return 'The AI service is temporarily unavailable.';
 }
 
 export interface QueryRewriteResult {
@@ -142,6 +179,9 @@ export async function rewriteQueryWithGemini(rawQuery: string): Promise<QueryRew
       };
     } catch (err) {
       lastReason = summarizeGeminiError(err);
+      if (isGeminiAuthOrBillingError(err)) {
+        break;
+      }
       console.warn(`Gemini query rewrite (${model}) failed:`, lastReason);
     }
   }
@@ -361,9 +401,9 @@ export async function streamAiOverview(options: {
     } catch (err) {
       const reason = summarizeGeminiError(err);
       if (i === 0) primaryReason = reason;
-      if (emittedAny || i === models.length - 1 || options.signal?.aborted) {
+      if (isGeminiAuthOrBillingError(err) || emittedAny || i === models.length - 1 || options.signal?.aborted) {
         const finalMsg =
-          i > 0 && primaryReason
+          !isGeminiAuthOrBillingError(err) && i > 0 && primaryReason
             ? `${models[0]} failed (${primaryReason}) and fallback ${model} also failed (${reason}).`
             : reason;
         throw new Error(finalMsg);
@@ -490,9 +530,11 @@ export async function identifyImageWithGemini(
     } catch (err) {
       const reason = summarizeGeminiError(err);
       if (i === 0) primaryReason = reason;
-      if (i === models.length - 1) {
+      if (isGeminiAuthOrBillingError(err) || i === models.length - 1) {
         throw new Error(
-          i > 0 ? `${models[0]} (${primaryReason}); fallback ${model} (${reason}).` : reason,
+          !isGeminiAuthOrBillingError(err) && i > 0
+            ? `${models[0]} (${primaryReason}); fallback ${model} (${reason}).`
+            : reason,
         );
       }
     }
@@ -554,9 +596,11 @@ export async function translateTextWithGemini(
     } catch (err) {
       const reason = summarizeGeminiError(err);
       if (i === 0) primaryReason = reason;
-      if (i === models.length - 1) {
+      if (isGeminiAuthOrBillingError(err) || i === models.length - 1) {
         throw new Error(
-          i > 0 ? `${models[0]} (${primaryReason}); fallback ${model} (${reason}).` : reason,
+          !isGeminiAuthOrBillingError(err) && i > 0
+            ? `${models[0]} (${primaryReason}); fallback ${model} (${reason}).`
+            : reason,
         );
       }
     }
@@ -623,9 +667,11 @@ export async function chatAiModeWithGemini(options: {
     } catch (err) {
       const reason = summarizeGeminiError(err);
       if (i === 0) primaryReason = reason;
-      if (i === models.length - 1) {
+      if (isGeminiAuthOrBillingError(err) || i === models.length - 1) {
         throw new Error(
-          i > 0 ? `${models[0]} (${primaryReason}); fallback ${model} (${reason}).` : reason,
+          !isGeminiAuthOrBillingError(err) && i > 0
+            ? `${models[0]} (${primaryReason}); fallback ${model} (${reason}).`
+            : reason,
         );
       }
     }
@@ -688,12 +734,12 @@ export async function probeGeminiKey(): Promise<{
     } catch (err) {
       const reason = summarizeGeminiError(err);
       if (i === 0) primaryError = reason;
-      if (i === models.length - 1) {
+      if (isGeminiAuthOrBillingError(err) || i === models.length - 1) {
         return {
           ok: false,
           latencyMs: Date.now() - start,
           message:
-            models.length > 1
+            !isGeminiAuthOrBillingError(err) && models.length > 1
               ? `${models[0]}: ${primaryError} · ${model}: ${reason}`
               : reason,
         };

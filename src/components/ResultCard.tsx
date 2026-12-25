@@ -1,7 +1,23 @@
 import { useState } from 'react';
 import { ArrowUpRight, Bookmark } from 'lucide-react';
 import { isBookmarked, toggleBookmark } from '../lib/bookmarks';
-import type { SourceResult } from '../lib/types';
+import type { SourceOrigin, SourceResult } from '../lib/types';
+
+const SOURCE_LABELS: Record<SourceOrigin, string> = {
+  serper: 'Serper',
+  tavily: 'Tavily',
+  wikipedia: 'Wikipedia',
+  youtube: 'YouTube',
+  gdelt: 'GDELT',
+  local: 'Local',
+  web: 'Web',
+};
+
+function formatSourceOrigins(source: SourceResult): string {
+  const list = source.sourcesUsed?.length ? source.sourcesUsed : [source.sourceOrigin];
+  const unique = Array.from(new Set(list)).map((id) => SOURCE_LABELS[id] || id);
+  return unique.join(' + ');
+}
 
 function DomainFavicon({ faviconUrl, domain }: { faviconUrl?: string; domain: string }) {
   const [failed, setFailed] = useState(false);
@@ -52,6 +68,7 @@ export function ResultCard({
 }) {
   const [saved, setSaved] = useState(() => isBookmarked(source.url));
   const formattedDate = formatDate(source.publishedAt);
+  const originLabel = formatSourceOrigins(source);
 
   return (
     <article
@@ -61,7 +78,7 @@ export function ResultCard({
       }`}
     >
       <div className="flex items-center justify-between gap-2 mb-1.5 min-w-0">
-        <div className="flex items-center gap-2 text-[12px] text-[#6A6760] dark:text-[#8E8D96] min-w-0">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-[#6A6760] dark:text-[#8E8D96] min-w-0">
           <span className="font-mono text-[11px] text-[#9A7432] dark:text-[#C9A461] shrink-0">
             [{source.index}]
           </span>
@@ -70,12 +87,9 @@ export function ResultCard({
             {source.domain}
           </span>
           {formattedDate && <span className="shrink-0">· {formattedDate}</span>}
-          {source.sourceOrigin === 'local' && (
-            <span className="shrink-0 text-[#9A7432] dark:text-[#C9A461]">· Local index</span>
-          )}
-          {source.sourceOrigin === 'wikipedia' && (
-            <span className="shrink-0 text-[#9A7432] dark:text-[#C9A461]">· Wikipedia fallback</span>
-          )}
+          <span className="shrink-0 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[#9A7432] dark:text-[#C9A461]">
+            · {originLabel}
+          </span>
         </div>
 
         <button

@@ -243,6 +243,9 @@ export default function App() {
           const payload = JSON.parse((evt as MessageEvent).data) as SearchMetaPayload;
           setMeta(payload);
           if (payload.aiFallbackNotice) setAiFallbackNotice(payload.aiFallbackNotice);
+          if (payload.aiModelUsed && /^gemini-/i.test(payload.aiModelUsed)) {
+            setAiModelUsed(payload.aiModelUsed);
+          }
           setLoadingMeta(false);
         } catch {
           setLoadingMeta(false);
@@ -305,7 +308,9 @@ export default function App() {
           setKnowledgePanel(payload.knowledgePanel ?? null);
           setCitationsSummary(payload.citationsValid ?? null);
           if (typeof payload.aiLatencyMs === 'number') setAiLatencyMs(payload.aiLatencyMs);
-          if (payload.aiModelUsed) setAiModelUsed(payload.aiModelUsed);
+          if (payload.aiModelUsed && /^gemini-/i.test(payload.aiModelUsed)) {
+            setAiModelUsed(payload.aiModelUsed);
+          }
           if (payload.aiFallbackNotice) setAiFallbackNotice(payload.aiFallbackNotice);
           if (payload.rewrittenQueries) {
             setMeta((prev) =>
@@ -659,18 +664,63 @@ export default function App() {
               </div>
             </div>
 
-            {/* Split timing line */}
+            {/* Split timing line + compact per-source status strip */}
             {tab !== 'maps' && tab !== 'ai' && meta && !loadingMeta && (
-              <div className="py-3 text-[12px] text-[#7A766E] dark:text-[#7E7D86] flex flex-wrap items-center gap-x-2 gap-y-1 tabular-nums">
-                <span>
-                  {meta.totalResults} {meta.totalResults === 1 ? 'result' : 'results'}
-                </span>
-                <span>· Results {meta.resultsLatencyMs} ms</span>
-                {typeof aiLatencyMs === 'number' && aiLatencyMs > 0 && (
-                  <span>· AI {aiLatencyMs} ms</span>
+              <div className="py-3 space-y-2">
+                <div className="text-[12px] text-[#7A766E] dark:text-[#7E7D86] flex flex-wrap items-center gap-x-2 gap-y-1 tabular-nums">
+                  <span>
+                    {meta.totalResults} {meta.totalResults === 1 ? 'result' : 'results'}
+                  </span>
+                  {typeof meta.firstResultLatencyMs === 'number' && (
+                    <span>· First result {meta.firstResultLatencyMs} ms</span>
+                  )}
+                  <span>· Total {meta.resultsLatencyMs} ms</span>
+                  {typeof aiLatencyMs === 'number' && aiLatencyMs > 0 && (
+                    <span>· AI {aiLatencyMs} ms</span>
+                  )}
+                  {meta.streamingSources && (
+                    <span className="text-[#9A7432] dark:text-[#C9A461]">· Loading more sources…</span>
+                  )}
+                  {meta.cached && <span>· Cached</span>}
+                  {meta.isLiveQuery && <span>· Live</span>}
+                </div>
+
+                {meta.sourceStatuses && meta.sourceStatuses.length > 0 && (
+                  <div
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums"
+                    aria-label="Search source statuses"
+                  >
+                    {meta.sourceStatuses
+                      .filter((s) => s.status !== 'skipped')
+                      .map((s) => {
+                        const tone =
+                          s.status === 'ok'
+                            ? 'text-[#3D3B37] dark:text-[#C8C7CE]'
+                            : s.status === 'timeout'
+                              ? 'text-[#B45309] dark:text-[#F59E0B]'
+                              : s.status === 'error'
+                                ? 'text-[#9A7432] dark:text-[#C9A461]'
+                                : s.status === 'pending'
+                                  ? 'text-[#9A7432] dark:text-[#C9A461] animate-pulse'
+                                  : 'text-[#9B968D] dark:text-[#5E5D66]';
+                        const detail =
+                          s.status === 'ok'
+                            ? `${s.count} · ${s.latencyMs}ms`
+                            : s.status === 'timeout'
+                              ? 'timed out (3s)'
+                              : s.status === 'pending'
+                                ? 'searching…'
+                                : s.status === 'not_configured'
+                                  ? 'not set'
+                                  : 'unavailable';
+                        return (
+                          <span key={s.id} className={tone} title={s.error || undefined}>
+                            {s.label}: {detail}
+                          </span>
+                        );
+                      })}
+                  </div>
                 )}
-                {meta.cached && <span>· Cached</span>}
-                {meta.isLiveQuery && <span>· Live</span>}
               </div>
             )}
 
@@ -718,7 +768,7 @@ export default function App() {
                   <div className="mb-6 py-4 border-y border-[#E5E2DC] dark:border-[#242428] flex flex-wrap items-center justify-between gap-4">
                     <div className="max-w-2xl">
                       <p className="text-[11.5px] uppercase tracking-[0.14em] text-[#9A7432] dark:text-[#C9A461] mb-1">
-                        Live web search unavailable
+                        {meta.allSourcesTimedOut ? 'Search timed out' : 'Live web search unavailable'}
                       </p>
                       <p className="text-[14px] leading-relaxed text-[#524F49] dark:text-[#A9A8B0]">
                         {meta.searchError}
@@ -827,9 +877,11 @@ export default function App() {
                               ))}
                             </>
                           ) : (
-                            !meta.searchError && (
+                            !meta.searchError && !meta.streamingSources && (
                               <p className="py-8 text-[15px] text-[#6A6760] dark:text-[#8E8D96]">
-                                No verified web results matched this query.
+                                {meta.allSourcesTimedOut
+                                  ? 'Search sources timed out before returning results. Please retry.'
+                                  : 'No verified web results matched this query.'}
                               </p>
                             )
                           )}

@@ -1,8 +1,9 @@
-import type { VideoResultItem } from '../src/lib/types';
+import type { SourceResult, VideoResultItem } from '../src/lib/types';
 import type { SarvagyaDB } from './db';
 
 const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const YT_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour cache to conserve YouTube quota
+export const YOUTUBE_TIMEOUT_MS = 3000;
 
 export function isYouTubeConfigured(): boolean {
   const k = process.env.YOUTUBE_API_KEY?.trim() || '';
@@ -33,50 +34,89 @@ export async function searchYouTubeVideos(
   query: string,
   db: SarvagyaDB,
   signal?: AbortSignal,
-): Promise<{ videos: VideoResultItem[]; cached: boolean; error?: string }> {
+  options: { maxResults?: number; timeoutMs?: number } = {},
+): Promise<{
+  videos: VideoResultItem[];
+  sources: SourceResult[];
+  cached: boolean;
+  latencyMs: number;
+  timedOut?: boolean;
+  error?: string;
+}> {
+  const start = Date.now();
   if (!isYouTubeConfigured()) {
     return {
       videos: [],
+      sources: [],
       cached: false,
-      error:
-        'YouTube video search is not configured yet. Add YOUTUBE_API_KEY in Settings → Secrets (or .env) to load live YouTube videos with durations and an in-app player.',
+      latencyMs: 0,
+      error: 'YouTube video search is not configured.',
     };
   }
 
-  const apiKey = process.env.YOUTUBE_API_KEY!.trim();
-  const cacheKey = `yt|v1|${query.trim().toLowerCase()}`;
+  const maxResults = Math.min(25, Math.max(4, options.maxResults ?? 12));
+  const cacheKey = `yt|v2|${maxResults}|${query.trim().toLowerCase()}`;
   const cachedRaw = db.getCached(cacheKey);
   if (cachedRaw) {
     try {
       const parsed = JSON.parse(cachedRaw) as VideoResultItem[];
-      return { videos: parsed, cached: true };
+      const sources: SourceResult[] = parsed.map((v, i) => ({
+        index: i + 1,
+        id: `yt-src-${v.videoId ?? i}`,
+        title: v.title,
+        url: v.url,
+        domain: 'youtube.com',
+        snippet: v.snippet || `${v.channelTitle || 'YouTube'}${v.duration ? ` · ${v.duration}` : ''}`,
+        publishedAt: v.publishedAt,
+        imageUrl: v.thumbnailUrl,
+        sourceOrigin: 'youtube',
+        sourcesUsed: ['youtube'],
+        score: Math.max(0.2, 0.72 - i * 0.04),
+      }));
+      return { videos: parsed, sources, cached: true, latencyMs: Date.now() - start };
     } catch {
       // ignore corrupted cache entry
     }
   }
 
+  const timeoutMs = options.timeoutMs ?? YOUTUBE_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onParentAbort = () => controller.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
+
+  const apiKey = process.env.YOUTUBE_API_KEY!.trim();
+
   try {
     const searchUrl = new URL(`${YOUTUBE_API_BASE}/search`);
     searchUrl.searchParams.set('part', 'snippet');
     searchUrl.searchParams.set('type', 'video');
-    searchUrl.searchParams.set('maxResults', '12');
+    searchUrl.searchParams.set('maxResults', String(maxResults));
     searchUrl.searchParams.set('safeSearch', 'moderate');
     searchUrl.searchParams.set('q', query);
     searchUrl.searchParams.set('key', apiKey);
 
-    const searchRes = await fetch(searchUrl.toString(), { signal });
+    const searchRes = await fetch(searchUrl.toString(), { signal: controller.signal });
     if (searchRes.status === 403 || searchRes.status === 429) {
       return {
         videos: [],
+        sources: [],
         cached: false,
-        error: 'YouTube API quota exceeded or key restricted. Please check YOUTUBE_API_KEY and try again later.',
+        latencyMs: Date.now() - start,
+        error: 'YouTube search limit reached or unavailable. Showing results from other sources.',
       };
     }
     if (!searchRes.ok) {
       return {
         videos: [],
+        sources: [],
         cached: false,
-        error: `YouTube API returned HTTP ${searchRes.status}.`,
+        latencyMs: Date.now() - start,
+        error: 'YouTube search is temporarily unavailable.',
       };
     }
 
@@ -99,7 +139,7 @@ export async function searchYouTubeVideos(
 
     const items = (searchJson.items ?? []).filter((i) => i.id?.videoId);
     if (items.length === 0) {
-      return { videos: [], cached: false };
+      return { videos: [], sources: [], cached: false, latencyMs: Date.now() - start };
     }
 
     const ids = items.map((i) => i.id!.videoId!).join(',');
@@ -109,7 +149,7 @@ export async function searchYouTubeVideos(
       detailUrl.searchParams.set('part', 'contentDetails,statistics');
       detailUrl.searchParams.set('id', ids);
       detailUrl.searchParams.set('key', apiKey);
-      const detailRes = await fetch(detailUrl.toString(), { signal });
+      const detailRes = await fetch(detailUrl.toString(), { signal: controller.signal });
       if (detailRes.ok) {
         const detailJson = (await detailRes.json()) as {
           items?: Array<{
@@ -153,19 +193,50 @@ export async function searchYouTubeVideos(
         thumbnailUrl: thumb,
         snippet: (sn.description || '').trim(),
         publishedAt: sn.publishedAt,
+        sourceOrigin: 'youtube',
       };
     });
 
+    const sources: SourceResult[] = videos.map((v, i) => ({
+      index: i + 1,
+      id: `yt-src-${v.videoId ?? i}`,
+      title: v.title,
+      url: v.url,
+      domain: 'youtube.com',
+      snippet: v.snippet || `${v.channelTitle || 'YouTube'}${v.duration ? ` · ${v.duration}` : ''}`,
+      publishedAt: v.publishedAt,
+      imageUrl: v.thumbnailUrl,
+      sourceOrigin: 'youtube',
+      sourcesUsed: ['youtube'],
+      score: Math.max(0.2, 0.72 - i * 0.04),
+    }));
+
     db.setCached(cacheKey, JSON.stringify(videos), YT_CACHE_TTL_MS);
-    return { videos, cached: false };
+    return { videos, sources, cached: false, latencyMs: Date.now() - start };
   } catch (err) {
+    const latencyMs = Date.now() - start;
+    if (timedOut) {
+      return {
+        videos: [],
+        sources: [],
+        cached: false,
+        latencyMs,
+        timedOut: true,
+        error: `YouTube timed out after ${Math.round(timeoutMs / 1000)}s.`,
+      };
+    }
     if (err instanceof Error && err.name === 'AbortError') {
-      return { videos: [], cached: false };
+      return { videos: [], sources: [], cached: false, latencyMs };
     }
     return {
       videos: [],
+      sources: [],
       cached: false,
-      error: err instanceof Error ? err.message : 'Unable to reach YouTube Data API.',
+      latencyMs,
+      error: 'YouTube search is temporarily unavailable.',
     };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onParentAbort);
   }
 }

@@ -220,7 +220,13 @@ export function AdminConsole() {
               Live Search
             </p>
             <p className="mt-1 font-serif text-xl text-[#141416] dark:text-[#EDEDEF]">
-              {ov.tavilyConfigured ? 'Tavily ready' : 'Missing key'}
+              {ov.serperConfigured && ov.tavilyConfigured
+                ? 'Serper + Tavily'
+                : ov.serperConfigured
+                  ? 'Serper ready'
+                  : ov.tavilyConfigured
+                    ? 'Tavily ready'
+                    : 'Wiki + GDELT'}
             </p>
           </div>
           <div>
@@ -228,7 +234,7 @@ export function AdminConsole() {
               AI Overview
             </p>
             <p className="mt-1 font-serif text-xl text-[#141416] dark:text-[#EDEDEF]">
-              {ov.geminiConfigured ? ov.geminiModel : 'Missing key'}
+              {ov.geminiConfigured ? (ov.geminiModel || 'Configured') : 'Missing key'}
             </p>
           </div>
           <div>

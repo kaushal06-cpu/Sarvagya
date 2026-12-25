@@ -2,9 +2,13 @@ import { stripHinglishFiller } from '../src/lib/relevance';
 import { isSafeHttpUrl } from '../src/lib/urlSafety';
 import type { ImageResultItem, SearchTab, SourceResult } from '../src/lib/types';
 
+export const WIKIPEDIA_TIMEOUT_MS = 3000;
+
 export interface WikipediaFallbackBundle {
   sources: SourceResult[];
   images: ImageResultItem[];
+  latencyMs: number;
+  timedOut?: boolean;
   error?: string;
 }
 
@@ -22,6 +26,13 @@ interface WikiActionPage {
   title?: string;
   snippet?: string;
   timestamp?: string;
+}
+
+class WikiTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`Wikipedia timed out after ${Math.round(ms / 1000)}s.`);
+    this.name = 'TimeoutError';
+  }
 }
 
 /**
@@ -70,9 +81,14 @@ async function querySingleWikipedia(
   searchTerm: string,
   limit: number,
   signal?: AbortSignal,
+  timeoutMs = WIKIPEDIA_TIMEOUT_MS,
 ): Promise<{ sources: SourceResult[]; images: ImageResultItem[] }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7000);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   const onParentAbort = () => controller.abort();
   signal?.addEventListener('abort', onParentAbort, { once: true });
 
@@ -82,7 +98,6 @@ async function querySingleWikipedia(
   };
 
   try {
-    // Prefer Wikimedia Core REST v1 search (returns title, excerpt, description, and thumbnail in 1 call)
     const coreUrl = new URL(`https://api.wikimedia.org/core/v1/wikipedia/${lang}/search/page`);
     coreUrl.searchParams.set('q', searchTerm);
     coreUrl.searchParams.set('limit', String(limit));
@@ -111,7 +126,8 @@ async function querySingleWikipedia(
           faviconUrl: 'https://en.wikipedia.org/static/favicon/wikipedia.ico',
           imageUrl: thumb,
           sourceOrigin: 'wikipedia',
-          score: Math.max(0.15, 0.55 - i * 0.04),
+          sourcesUsed: ['wikipedia'],
+          score: Math.max(0.15, 0.62 - i * 0.04),
         });
 
         if (thumb) {
@@ -122,13 +138,13 @@ async function querySingleWikipedia(
             sourceUrl: pageUrl,
             domain: `${lang}.wikipedia.org`,
             description: p.description || `Image from Wikipedia article "${p.title}"`,
+            sourceOrigin: 'wikipedia',
           });
         }
       }
       if (sources.length > 0) return { sources, images };
     }
 
-    // Secondary fallback: MediaWiki Action API
     const endpoint = new URL(`https://${lang}.wikipedia.org/w/api.php`);
     endpoint.searchParams.set('action', 'query');
     endpoint.searchParams.set('format', 'json');
@@ -139,7 +155,11 @@ async function querySingleWikipedia(
 
     const res = await fetch(endpoint.toString(), { headers, signal: controller.signal });
     if (!res.ok) {
-      throw new Error(`Wikipedia (${lang}) returned HTTP ${res.status}.`);
+      throw new Error(
+        res.status === 429
+          ? 'Wikipedia rate limit reached briefly.'
+          : 'Wikipedia is temporarily unavailable.',
+      );
     }
     const data = (await res.json()) as {
       query?: { search?: WikiActionPage[] };
@@ -157,10 +177,16 @@ async function querySingleWikipedia(
         publishedAt: p.timestamp,
         faviconUrl: 'https://en.wikipedia.org/static/favicon/wikipedia.ico',
         sourceOrigin: 'wikipedia' as const,
-        score: Math.max(0.15, 0.55 - i * 0.04),
+        sourcesUsed: ['wikipedia' as const],
+        score: Math.max(0.15, 0.62 - i * 0.04),
       }));
 
     return { sources, images: [] };
+  } catch (err) {
+    if (timedOut) {
+      throw new WikiTimeoutError(timeoutMs);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onParentAbort);
@@ -168,16 +194,16 @@ async function querySingleWikipedia(
 }
 
 /**
- * Free Wikimedia / Wikipedia fallback so Sarvagya never shows an empty screen when Tavily is
- * missing, invalid, rate-limited, or out of quota. Queries native-script Wikipedia
- * (Hindi / Gujarati) plus English Wikipedia across original and rewritten queries.
+ * First-class parallel Wikipedia search (English, Hindi, Gujarati) with strict 3s timeout.
  */
 export async function searchWikipediaFallback(
   queryCandidates: string[],
   tab: SearchTab,
   blockedDomains: Set<string> = new Set(),
   signal?: AbortSignal,
+  timeoutMs = WIKIPEDIA_TIMEOUT_MS,
 ): Promise<WikipediaFallbackBundle> {
+  const start = Date.now();
   const cleanedCandidates: string[] = [];
   for (const raw of queryCandidates) {
     const trimmed = raw.trim();
@@ -219,11 +245,11 @@ export async function searchWikipediaFallback(
     tasks.push({ lang: nativeLangs[0], term: primary });
   }
 
-  if (tasks.length === 0) return { sources: [], images: [] };
+  if (tasks.length === 0) return { sources: [], images: [], latencyMs: 0 };
 
   try {
     const settled = await Promise.allSettled(
-      tasks.map((t) => querySingleWikipedia(t.lang, t.term, tab === 'images' ? 8 : 6, signal)),
+      tasks.map((t) => querySingleWikipedia(t.lang, t.term, tab === 'images' ? 10 : 8, signal, timeoutMs)),
     );
 
     const sources: SourceResult[] = [];
@@ -231,6 +257,7 @@ export async function searchWikipediaFallback(
     const seenUrls = new Set<string>();
     const seenImgs = new Set<string>();
     let lastError: string | undefined;
+    let sawTimeout = false;
 
     for (const item of settled) {
       if (item.status === 'fulfilled') {
@@ -245,20 +272,34 @@ export async function searchWikipediaFallback(
           images.push(im);
         }
       } else {
-        lastError = item.reason instanceof Error ? item.reason.message : 'Wikipedia lookup failed.';
+        if (item.reason instanceof WikiTimeoutError) {
+          sawTimeout = true;
+          lastError = item.reason.message;
+        } else if (item.reason instanceof Error && item.reason.name === 'AbortError') {
+          // parent cancelled
+        } else {
+          lastError =
+            item.reason instanceof Error && /Wikipedia/.test(item.reason.message)
+              ? item.reason.message
+              : 'Wikipedia is temporarily unavailable.';
+        }
       }
     }
 
+    const latencyMs = Date.now() - start;
     return {
-      sources: sources.slice(0, 10).map((s, idx) => ({ ...s, index: idx + 1 })),
-      images: images.slice(0, 10),
-      error: sources.length === 0 ? lastError : undefined,
+      sources: sources.map((s, idx) => ({ ...s, index: idx + 1 })),
+      images,
+      latencyMs,
+      timedOut: sources.length === 0 && images.length === 0 && sawTimeout,
+      error: sources.length === 0 && images.length === 0 ? lastError : undefined,
     };
-  } catch (err) {
+  } catch {
     return {
       sources: [],
       images: [],
-      error: err instanceof Error ? err.message : 'Wikipedia fallback failed.',
+      latencyMs: Date.now() - start,
+      error: 'Wikipedia is temporarily unavailable.',
     };
   }
 }
