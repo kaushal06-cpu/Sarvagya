@@ -1,0 +1,76 @@
+{
+  "settings": {
+    "number_of_shards": 3,
+    "number_of_replicas": 1,
+    "analysis": {
+      "filter": {
+        "en_stop": { "type": "stop", "stopwords": "_english_" },
+        "en_stem": { "type": "stemmer", "language": "english" },
+        "hi_stop": { "type": "stop", "stopwords": ["का", "की", "के", "को", "में", "से", "पर", "है", "हैं", "और", "या", "यह", "वह", "एक", "भी"] },
+        "gu_stop": { "type": "stop", "stopwords": ["અને", "કે", "માં", "છે", "ના", "ની", "નું", "ને", "પર", "થી", "એક", "આ", "તે", "પણ", "માટે"] },
+        "edge_ngram_filter": { "type": "edge_ngram", "min_gram": 2, "max_gram": 18 }
+      },
+      "analyzer": {
+        "sarvagya_en": {
+          "tokenizer": "standard",
+          "filter": ["lowercase", "asciifolding", "en_stop", "en_stem"]
+        },
+        "sarvagya_hi": {
+          "tokenizer": "standard",
+          "filter": ["lowercase", "hindi_normalization", "hi_stop", "hindi_stemmer"]
+        },
+        "sarvagya_gu": {
+          "tokenizer": "standard",
+          "filter": ["lowercase", "indic_normalization", "gu_stop"]
+        },
+        "sarvagya_url": {
+          "tokenizer": "pattern",
+          "pattern": "[/:._\\-?=&]+",
+          "filter": ["lowercase"]
+        },
+        "sarvagya_autocomplete": {
+          "tokenizer": "standard",
+          "filter": ["lowercase", "edge_ngram_filter"]
+        }
+      }
+    }
+  },
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "url": { "type": "keyword", "fields": { "tokens": { "type": "text", "analyzer": "sarvagya_url" } } },
+      "canonical_url": { "type": "keyword" },
+      "domain": { "type": "keyword" },
+      "language": { "type": "keyword" },
+      "file_type": { "type": "keyword" },
+      "safe_flag": { "type": "boolean" },
+      "is_news": { "type": "boolean" },
+      "dead": { "type": "boolean" },
+      "title": {
+        "type": "text",
+        "analyzer": "sarvagya_en",
+        "fields": {
+          "hi": { "type": "text", "analyzer": "sarvagya_hi" },
+          "gu": { "type": "text", "analyzer": "sarvagya_gu" },
+          "suggest": { "type": "text", "analyzer": "sarvagya_autocomplete", "search_analyzer": "standard" }
+        }
+      },
+      "description": { "type": "text", "analyzer": "sarvagya_en" },
+      "headings": { "type": "text", "analyzer": "sarvagya_en" },
+      "body": {
+        "type": "text",
+        "analyzer": "sarvagya_en",
+        "fields": {
+          "hi": { "type": "text", "analyzer": "sarvagya_hi" },
+          "gu": { "type": "text", "analyzer": "sarvagya_gu" }
+        }
+      },
+      "anchor_text": { "type": "text", "analyzer": "sarvagya_en" },
+      "pagerank": { "type": "rank_feature" },
+      "spam_score": { "type": "float" },
+      "simhash": { "type": "keyword" },
+      "published_at": { "type": "date" },
+      "crawled_at": { "type": "date" }
+    }
+  }
+}

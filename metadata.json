@@ -1,0 +1,6 @@
+{
+  "name": "Sarvagya",
+  "description": "Multilingual web search engine for English, Hindi, and Gujarati with transparent BM25 and PageRank ranking, SSRF-safe crawling, instant answers, and an operations console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
